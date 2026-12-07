@@ -86,6 +86,29 @@ def atomic_save_json(filepath: str | Path, data: Any) -> None:
         raise
 
 
+def write_text_atomic(dest: str | Path, text: str) -> None:
+    """Write ``text`` to ``dest`` so that ``dest`` ends up either complete or exactly as it was.
+
+    Saved as UTF-8 with a byte-order mark and Windows line endings: without them, older Notepad and
+    WordPad show accented song titles as garbage and the whole list on one line. Raises OSError.
+    """
+    dest = Path(dest)
+    data = text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-8-sig")
+    partial = dest.with_name(f"{dest.name}.{os.getpid()}.partial")
+    try:
+        with partial.open("wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if partial.stat().st_size != len(data):
+            raise OSError(f"{dest.name} was not written completely")
+        replace_with_retry(partial, dest)
+    except OSError:
+        with contextlib.suppress(OSError):
+            partial.unlink()
+        raise
+
+
 def sanitize_filename(name: str | None, max_len: int = 120) -> str:
     """Sanitize filename to prevent illegal character errors on FAT32/exFAT and NTFS, clamped to max_len."""
     clean = re.sub(r'[\x00-\x1f\\/*?:"<>|]', "_", str(name or "")).strip(". ")

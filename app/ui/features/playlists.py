@@ -8,12 +8,18 @@ import math
 import os
 import tkinter as tk
 from collections.abc import Sequence
+from datetime import date
 from pathlib import Path
 
 import pygame
 
 from app.config import PLAYLISTS_PATH, log_error, sanitize_filename
-from app.controllers.playlist_controller import PlaylistLoadResult
+from app.controllers.playlist_controller import (
+    SONG_LISTS_FOLDER,
+    PlaylistLoadResult,
+    playlist_text,
+    save_playlist_text,
+)
 from app.core.audio_engine import NoAudioDeviceError
 from app.core.task_manager import task_mgr
 from app.models import SongRow
@@ -276,6 +282,68 @@ class PlaylistMixin(AppBase):
         self.refresh_playlist_listbox()
         self._schedule_settings_save()
         self.set_status(f"The playlist '{restored}' is back.", icon="↩️")
+
+    def save_playlist_as_text(self) -> None:
+        """Save the songs of the playlist that is showing as a text file, to read or print."""
+        name = self.active_playlist_name
+        tracks = list(self.playlist_ctrl.get_active_tracks(name))
+        if not tracks:
+            dialogs.show_warning(
+                self.root, "Empty Playlist", "Add some songs to this playlist first, then save its song list."
+            )
+            return
+        # Rows are read here, from memory: the worker must not touch the window's state.
+        text = playlist_text(name, self._song_rows_for(tracks), date.today())
+        folder = Path(PLAYLISTS_PATH).parent / SONG_LISTS_FOLDER
+
+        def _worker() -> None:
+            try:
+                saved = save_playlist_text(folder, name, text)
+            except OSError as err:
+                logger.exception("The song list of the playlist %r could not be saved", name)
+                self._safe_after(0, self._playlist_text_failed, err)
+                return
+            self._safe_after(0, self._playlist_text_saved, name, saved)
+
+        if task_mgr.submit_task(_worker) is not None:
+            self.set_status(f"Saving the song list of '{name}'…", icon="📄")
+
+    def _playlist_text_saved(self, name: str, saved: Path) -> None:
+        """Say where the song list went, and open it in Notepad when the user wants to read or print it."""
+        if self._is_shutting_down:
+            return
+        self.set_status(f"Saved the song list of '{name}' as '{saved.name}'.", icon="📄")
+        wants_to_open = dialogs.ask_yes_no(
+            self.root,
+            "Song List Saved",
+            f"The songs of the playlist '{name}' were saved as '{saved.name}', in the "
+            f"'{saved.parent.name}' folder inside your '{saved.parent.parent.name}' folder.\n\n"
+            "Open it to read it, or to print it (in Notepad: File, then Print).",
+            yes="Open the song list",
+            no="Not now",
+            icon="📄",
+        )
+        if not wants_to_open:
+            return
+        try:
+            # Safe: the path is the text file this app just wrote; it opens in the user's own editor.
+            os.startfile(saved)  # nosec B606
+        except OSError as err:
+            logger.error("Could not open the song list %s: %s", saved, err)
+            dialogs.show_warning(
+                self.root,
+                "Song List Not Opened",
+                "The song list was saved, but it could not be opened.\n\n"
+                f"You can find it in the '{saved.parent.name}' folder inside your "
+                f"'{saved.parent.parent.name}' folder, and open it from there.",
+            )
+
+    def _playlist_text_failed(self, err: OSError) -> None:
+        """Tell the user that the song list was not saved, and why in plain words."""
+        if self._is_shutting_down:
+            return
+        self.set_status("The song list could not be saved.", icon="⚠️")
+        show_friendly_error(self.root, err, "generic")
 
     def add_to_playlist(self) -> None:
         sel = listbox_selection(self.listbox_lib) if hasattr(self, "listbox_lib") else ()
