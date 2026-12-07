@@ -43,6 +43,11 @@ def _playlist_of(window: Any, folder: Path, *songs: tuple[str, str, float]) -> l
     return paths
 
 
+def _warnings_titled(warned: Any, title: str) -> list[str]:
+    """Messages of the warnings shown with this title."""
+    return [call.args[2] for call in warned.call_args_list if call.args[1] == title]
+
+
 def _lists_in(folder: Path) -> list[Path]:
     return sorted((folder / SONG_LISTS_FOLDER).glob("*.txt")) if (folder / SONG_LISTS_FOLDER).exists() else []
 
@@ -179,11 +184,12 @@ def test_song_list_that_will_not_open_says_where_it_is(studio: Any, tmp_path: Pa
         patch("app.ui.dialogs.show_warning") as warned,
     ):
         studio.save_playlist_as_text()
-        _pump(studio, lambda: warned.called)
+        _pump(studio, lambda: bool(_warnings_titled(warned, "Song List Not Opened")))
 
     assert len(_lists_in(tmp_path)) == 1
-    assert warned.call_args.args[1] == "Song List Not Opened"
-    assert "Playlist Song Lists" in warned.call_args.args[2]
+    # By title: on a PC without FFmpeg (the GitHub runner) a "Missing Helper File" warning comes too.
+    [message] = _warnings_titled(warned, "Song List Not Opened")
+    assert "Playlist Song Lists" in message
 
 
 def test_song_list_is_not_opened_when_the_user_says_not_now(studio: Any, tmp_path: Path) -> None:
