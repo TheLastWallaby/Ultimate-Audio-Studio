@@ -940,6 +940,8 @@ class UltimateAudioStudio(
             "STEP 3: PLAYLISTS & EXPORT\n"
             "• Playlists: Organize favorite songs with 'New Playlist'. Change the order by dragging a song "
             "up or down in the list, or with ▲ Up and ▼ Down.\n"
+            "• Save Song List: Saves the songs of the playlist as a text file in the 'Playlist Song Lists' "
+            "folder inside your Music folder, so you can read or print it.\n"
             "• USB Flash Drive: Plug in a USB flash drive, choose it from the list, and click 'Export Playlist Now'. "
             "Songs are normalized and an M3U playlist file is created automatically for car stereos! "
             "Click 'Eject' before unplugging the drive.\n"

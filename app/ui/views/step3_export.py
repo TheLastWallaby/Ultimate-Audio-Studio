@@ -178,6 +178,18 @@ def build_step3_view(parent: tk.Misc, app: UltimateAudioStudio) -> None:
         fill=tk.X, pady=1
     )
 
+    btn_pl_text = create_button(
+        parent,
+        "📄 Save Song List",
+        app.save_playlist_as_text,
+        bg=COLOR_BTN_NEUTRAL,
+        fg=TEXT_DARK,
+        font=FONT_BTN_SUB,
+        pady=2,
+    )
+    btn_pl_text.pack(fill=tk.X, pady=1)
+    ToolTip(btn_pl_text, "Save the songs of this playlist as a text file you can read or print")
+
     # Export Container Card
     f_exp_card = tk.Frame(parent, bg=BG_SUB_CARD, padx=6, pady=6, highlightbackground=BORDER_MAIN, highlightthickness=1)
     f_exp_card.pack(fill=tk.X, pady=2)

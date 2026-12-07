@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 from app.config import DEFAULT_PLAYLIST_NAME, atomic_save_json
-from app.core.file_utils import copy_file_atomic
+from app.core.file_utils import copy_file_atomic, sanitize_filename, unused_path, write_text_atomic
+from app.core.time_utils import format_time
+from app.models import SongRow
 
 logger = logging.getLogger(__name__)
 
 LAST_GOOD_SUFFIX = ".bak"
+# Folder (inside the Music folder) that "Save Song List" writes the text lists into.
+SONG_LISTS_FOLDER = "Playlist Song Lists"
 
 
 @dataclass(slots=True, frozen=True)
@@ -77,6 +84,57 @@ def _keep_as_last_good(path: Path) -> None:
         copy_file_atomic(path, last_good_path(path))
     except OSError as err:
         logger.warning("Could not keep a spare copy of the playlists file: %s", err)
+
+
+def _spoken_length(seconds: float) -> str:
+    """A length the way it is said: "45 minutes", "1 hour 5 minutes" (part minutes count as one)."""
+    hours, minutes = divmod(math.ceil(seconds / 60), 60)
+    minutes_text = "1 minute" if minutes == 1 else f"{minutes} minutes"
+    if not hours:
+        return minutes_text
+    hours_text = "1 hour" if hours == 1 else f"{hours} hours"
+    return f"{hours_text} {minutes_text}" if minutes else hours_text
+
+
+def playlist_text(name: str, rows: Sequence[SongRow], saved_on: date) -> str:
+    """The songs of a playlist as a numbered list, to read on screen or print.
+
+    Songs whose file is gone stay in the list, marked: the list is the record of what the playlist
+    holds, and a missing song is one the user may want to find again.
+    """
+    width = len(str(len(rows)))
+    lines = [f"Playlist: {name}", f"Saved on {saved_on.day} {saved_on:%B %Y}", ""]
+    for number, row in enumerate(rows, 1):
+        if row.missing:
+            detail = "  (song file not found)"
+        elif row.seconds > 0:
+            detail = f"  ({format_time(row.seconds)})"
+        else:
+            detail = ""
+        lines.append(f"{number:>{width}}. {row.label}{detail}")
+    seconds = sum(row.seconds for row in rows if not row.missing and row.seconds > 0)
+    unknown = sum(1 for row in rows if row.missing or row.seconds <= 0)
+    songs = "1 song" if len(rows) == 1 else f"{len(rows)} songs"
+    total = songs
+    if seconds:
+        total += f", {_spoken_length(seconds)} in total"
+        if unknown:
+            total += f" (not counting {unknown} whose length is not known)"
+    lines += ["", total, ""]
+    return "\n".join(lines)
+
+
+def save_playlist_text(folder: str | Path, name: str, text: str) -> Path:
+    """Write a playlist's song list into ``folder`` as "<name>.txt" and return where it went.
+
+    An earlier list of the same playlist is kept ("<name> (2).txt"): the user may have printed or
+    written on it. Raises OSError.
+    """
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = unused_path(folder / f"{sanitize_filename(name)}.txt")
+    write_text_atomic(dest, text)
+    return dest
 
 
 class PlaylistController:
