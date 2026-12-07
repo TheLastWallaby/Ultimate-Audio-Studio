@@ -191,8 +191,12 @@ def _clip_args(
     if wav:
         args = ["-y", "-accurate_seek", "-ss", f"{s_time:.3f}", "-i", filepath, "-t", f"{dur:.3f}"]
         return args + ["-af", audio_filter, "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le"] + retitle
-    # Place -ss after -i for MP3 so stream 0:v (attached cover art at t=0) is preserved
-    args = ["-y", "-i", filepath, "-ss", f"{s_time:.3f}", "-t", f"{dur:.3f}", "-af", audio_filter]
+    # No seek before "-i", so the cover picture (stream 0:v, at the very start) is kept. The cut is
+    # made inside the filter, ahead of the fades: with "-ss" after "-i" the fades ran on the full
+    # song's clock, and a clip starting later than its own length had faded out before it began, so
+    # it was saved as silence.
+    trimmed = f"asetpts=PTS-STARTPTS,atrim=start={s_time:.3f}:duration={dur:.3f},{audio_filter}"
+    args = ["-y", "-i", filepath, "-af", trimmed]
     if cover == "none":
         return args + mp3_audio_only_args() + retitle
     return args + mp3_output_args(cover) + retitle
