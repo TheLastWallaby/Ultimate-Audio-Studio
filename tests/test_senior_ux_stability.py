@@ -251,7 +251,11 @@ class TestUsbExport(unittest.TestCase):
                     while not start.called and time.monotonic() < deadline:
                         app.root.update()
                         time.sleep(0.01)
-                self.assertIn("earlier export", ask.call_args[0][2])
+                # On a PC without FFmpeg (the GitHub runner) the window's "Missing Helper File"
+                # warning can also come through ask_choice while the loop runs, so the export's
+                # question is looked for among all the calls, not taken to be the last one.
+                messages = [call.args[2] for call in ask.call_args_list]
+                self.assertTrue(any("earlier export" in m for m in messages), messages)
                 self.assertTrue(start.call_args.kwargs["clear_existing"])
                 self.assertTrue(app.btn_cancel_export.winfo_manager())  # Stop Export is offered
                 app._end_export("done")
