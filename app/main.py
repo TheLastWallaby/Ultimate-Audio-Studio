@@ -164,7 +164,8 @@ class UltimateAudioStudio(
     is owned by the controllers and exposed here through ``AppBase``'s ``ControllerState`` descriptors.
     """
 
-    _saved_geometry: str | None
+    _saved_geometry: str | None = None
+    _saved_maximized: bool = True
     # The Help Guide window while it is open, so the Help button shows it instead of opening another.
     _help_window: tk.Toplevel | None = None
 
@@ -172,8 +173,8 @@ class UltimateAudioStudio(
         self.root = root
         self.root.title(f"{WINDOW_TITLE_PREFIX}{APP_VERSION}")
 
-        # Responsive geometry. Sizes are in physical pixels, so scale the design size by the
-        # Windows display scaling (125%/150%...) and start maximized when it does not fit.
+        # Responsive geometry: the size Restore Down gives when nothing is saved. Sizes are in physical
+        # pixels, so scale the design size by the Windows display scaling (125%/150%...).
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
         ui_scale = max(1.0, self.root.winfo_fpixels("1i") / 96.0)
@@ -278,16 +279,7 @@ class UltimateAudioStudio(
         self._timer_hotplug_debounce = None
         self._timer_status_flash: str | None = None
 
-        if getattr(self, "_saved_geometry", None):
-            try:
-                self.root.geometry(self._saved_geometry)
-            except Exception:
-                pass
-        elif self._start_maximized:
-            try:
-                self.root.state("zoomed")
-            except tk.TclError:
-                pass
+        self._apply_start_placement()
 
         self._build_layout()
         self.build_column_1()
@@ -402,9 +394,39 @@ class UltimateAudioStudio(
         self.text_size = s.text_size if s.text_size in TEXT_SIZES else DEFAULT_TEXT_SIZE
         self._saved_active_playlist = s.active_playlist
         self._saved_geometry = restorable_geometry(s.geometry)
+        self._saved_maximized = s.maximized
         if settings_mgr.damaged_copy is not None or settings_mgr.read_failed:
             # After the window is up: a dialog during start-up would appear before the app does.
             self.root.after(800, self._report_settings_problem)
+
+    def _apply_start_placement(self) -> None:
+        """Open maximized, so the large controls have room, unless the user last chose a smaller window.
+
+        The saved size is applied first either way: it is where Restore Down goes.
+        """
+        if self._saved_geometry:
+            try:
+                self.root.geometry(self._saved_geometry)
+            except tk.TclError as err:
+                logger.warning("Saved window size %r was not usable: %s", self._saved_geometry, err)
+        if not (self._saved_maximized or self._start_maximized):
+            return
+        if self.root.state() == "withdrawn":
+            return  # maximizing would show a window that was hidden on purpose (tests, the self-test)
+        try:
+            self.root.state("zoomed")
+        except tk.TclError as err:
+            logger.warning("The window could not be maximized: %s", err)
+
+    def _window_placement(self) -> dict[str, object]:
+        """The settings that reopen the window as the user left it: maximized, or at its size and place."""
+        state = self.root.state()
+        if state == "zoomed":
+            # The maximized size is the screen's: keep the saved smaller size for Restore Down.
+            return {"maximized": True}
+        if state == "normal":
+            return {"maximized": False, "geometry": self.root.geometry()}
+        return {}  # minimized or hidden: says nothing about how the user wants the window
 
     def _report_unavailable_library_folder(self) -> None:
         """Tell the user that their chosen music folder is not there, and how to get it back."""
@@ -491,7 +513,7 @@ class UltimateAudioStudio(
                 auto_level_playback=bool(self.auto_level_playback.get())
                 if hasattr(self, "auto_level_playback")
                 else False,
-                geometry=self.root.geometry(),
+                **self._window_placement(),
                 text_size=getattr(self, "text_size", DEFAULT_TEXT_SIZE),
                 active_playlist=self.active_playlist_name or "",
             )

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import json
 import logging
 import os
 import subprocess
@@ -26,7 +27,7 @@ from app.core.cache_manager import cache_mgr
 from app.core.errors import friendly_error
 from app.core.process_utils import ProcessResult, ffmpeg_timed_out, run_ffmpeg
 from app.main import UltimateAudioStudio, restorable_geometry
-from app.models import ReleaseInfo, SearchResult
+from app.models import AppSettings, ReleaseInfo, SearchResult
 from app.platform_utils import is_on_a_monitor, kill_process_tree
 from app.services import clipper, exporter, updater
 from app.services.clipper import clip_audio_worker
@@ -807,6 +808,81 @@ def test_window_saved_on_a_missing_screen_opens_where_it_can_be_seen() -> None:
     finally:
         window.on_close()
         settings_mgr.update_settings(geometry=None)
+
+
+# --- 12b. Opening maximized -------------------------------------------------------------------------
+
+
+def _saved_settings_on_disk() -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(Path(settings_mgr.settings_path).read_text(encoding="utf-8"))
+    return data
+
+
+def test_window_opens_maximized_when_nothing_is_saved() -> None:
+    assert AppSettings().maximized
+    assert AppSettings.from_dict({"geometry": "1360x820+100+50"}).maximized  # settings from before this
+    assert not AppSettings.from_dict(AppSettings(maximized=False).to_dict()).maximized
+
+
+def test_start_maximizes_the_window_and_keeps_the_saved_size_for_restore_down(studio: Any) -> None:
+    studio._saved_geometry = "1200x700+50+50"
+    studio._saved_maximized = True
+    with (
+        patch.object(studio.root, "state", side_effect=lambda *a: "normal" if not a else "") as state,
+        patch.object(studio.root, "geometry") as geometry,
+    ):
+        studio._apply_start_placement()
+
+    geometry.assert_called_once_with("1200x700+50+50")
+    state.assert_called_with("zoomed")
+
+
+def test_a_window_the_user_made_smaller_reopens_smaller(studio: Any) -> None:
+    studio._saved_maximized = False
+    studio._start_maximized = False  # the design size fits this screen
+    with patch.object(studio.root, "state", return_value="normal") as state:
+        studio._apply_start_placement()
+
+    assert all(call.args == () for call in state.call_args_list)  # only asked, never maximized
+
+
+def test_a_hidden_window_is_not_shown_by_maximizing(studio: Any) -> None:
+    studio._saved_maximized = True
+    studio._apply_start_placement()
+
+    assert studio.root.state() == "withdrawn"
+
+
+def test_closing_maximized_remembers_it_and_keeps_the_smaller_size(studio: Any) -> None:
+    settings_mgr.update_settings(geometry="1200x700+50+50", maximized=False)
+    with patch.object(studio.root, "state", return_value="zoomed"):
+        studio._save_settings()
+
+    saved = _saved_settings_on_disk()
+    assert saved["maximized"] is True
+    assert saved["geometry"] == "1200x700+50+50"  # not the screen-sized maximized geometry
+
+
+def test_closing_as_a_smaller_window_remembers_its_size(studio: Any) -> None:
+    with (
+        patch.object(studio.root, "state", return_value="normal"),
+        patch.object(studio.root, "geometry", return_value="1100x650+40+30"),
+    ):
+        studio._save_settings()
+
+    saved = _saved_settings_on_disk()
+    assert saved["maximized"] is False
+    assert saved["geometry"] == "1100x650+40+30"
+
+
+def test_closing_while_minimized_leaves_the_saved_placement_alone(studio: Any) -> None:
+    settings_mgr.update_settings(geometry="1200x700+50+50", maximized=True)
+    with patch.object(studio.root, "state", return_value="iconic"):
+        studio._save_settings()
+
+    saved = _saved_settings_on_disk()
+    assert saved["maximized"] is True
+    assert saved["geometry"] == "1200x700+50+50"
 
 
 # --- 13. Long clips --------------------------------------------------------------------------------
