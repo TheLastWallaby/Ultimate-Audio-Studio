@@ -202,6 +202,9 @@ class AppSettings:
     even_volume: bool = True
     auto_level_playback: bool = False
     geometry: str | None = None
+    # Maximized unless the user last closed it as a smaller window; ``geometry`` is then the size
+    # Restore Down returns to.
+    maximized: bool = True
     github_update_token: str = ""
     text_size: str = "Normal"
     active_playlist: str = ""
@@ -217,6 +220,7 @@ class AppSettings:
             "even_volume": self.even_volume,
             "auto_level_playback": self.auto_level_playback,
             "geometry": self.geometry,
+            "maximized": self.maximized,
             "github_update_token": self.github_update_token,
             "text_size": self.text_size,
             "active_playlist": self.active_playlist,
@@ -236,6 +240,7 @@ class AppSettings:
             "even_volume",
             "auto_level_playback",
             "geometry",
+            "maximized",
             "github_update_token",
             "text_size",
             "active_playlist",
@@ -250,6 +255,7 @@ class AppSettings:
             even_volume=bool(data.get("even_volume", True)),
             auto_level_playback=bool(data.get("auto_level_playback", False)),
             geometry=data.get("geometry"),
+            maximized=bool(data.get("maximized", True)),
             github_update_token=str(data.get("github_update_token") or ""),
             text_size=str(data.get("text_size") or "Normal"),
             active_playlist=str(data.get("active_playlist") or ""),
