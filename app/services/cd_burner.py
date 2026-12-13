@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 import pythoncom
 from win32com.client.dynamic import Dispatch
@@ -14,6 +15,7 @@ from win32com.shell import shell
 from win32com.storagecon import STGM_READ, STGM_SHARE_DENY_WRITE
 
 from app.core.process_utils import CancelToken
+from app.services.cd_text import LEAD_IN, LEAD_OUT, PREGAP, RAW_BYTES, DiscText, disc_text, write_image
 from app.services.exporter import ExportReport, ProgressFn, StatusFn, encode_cd_track, measure_loudnorm
 
 logger = logging.getLogger(__name__)
@@ -26,7 +28,17 @@ class BurnError(Exception):
     """A problem with instructions that can be shown directly to the user."""
 
 
+class _RawWriter(Protocol):
+    RequestedSectorType: int
+    LastPossibleStartOfLeadout: int
+
+    def PrepareMedia(self) -> None: ...
+    def WriteMedia(self, stream: object) -> None: ...
+    def ReleaseMedia(self) -> None: ...
+
+
 class _Writer(Protocol):
+    Recorder: object
     FreeSectorsOnMedia: int
 
     def PrepareMedia(self) -> None: ...
@@ -79,6 +91,100 @@ def _pad_track(path: Path) -> int:
     return sectors
 
 
+# IMAPI_FORMAT2_RAW_CD_SUBCODE_IS_RAW carries all 96 subchannel bytes.
+_RAW_96 = 3
+_AUDIO_ONLY = "This CD has the music only. To include song names, use a burner that supports CD-Text."
+
+
+def _raw_writer(writer: _Writer) -> _RawWriter | None:
+    recorder = writer.Recorder
+    raw = Dispatch("IMAPI2.MsftDiscFormat2RawCD")
+    if not raw.IsRecorderSupported(recorder):
+        return None
+    raw.ClientName = "Ultimate Audio Studio"
+    raw.Recorder = recorder
+    if _RAW_96 not in raw.SupportedSectorTypes or not raw.IsCurrentMediaSupported(recorder):
+        return None
+    if not raw.MediaPhysicallyBlank:
+        raise BurnError(BLANK_DISC)
+    return cast(_RawWriter, raw)
+
+
+def _raw_image(tracks: Sequence[Path], text: DiscText, token: CancelToken) -> tuple[Path, int]:
+    creator = Dispatch("IMAPI2.MsftRawCDImageCreator")
+    creator.ResultingImageType = _RAW_96
+    creator.DisableGaplessAudio = True
+    stream = None
+    try:
+        for track in tracks:
+            if token.is_set():
+                raise InterruptedError
+            creator.AddTrack(0, open_stream(track))
+        leadout = int(creator.StartOfLeadout)
+        image = tracks[0].with_name("disc.bin")
+        required = (LEAD_IN + PREGAP + leadout + LEAD_OUT) * RAW_BYTES
+        if shutil.disk_usage(image.parent).free < required:
+            raise BurnError("There isn’t enough space on this computer to prepare the CD. Free up 2 GB and try again.")
+        stream = creator.CreateResultImage().QueryInterface(pythoncom.IID_IStream)
+        write_image(image, stream, text, leadout, token)
+        return image, leadout
+    finally:
+        # Drop the COM file handles even if the exception traceback retains this frame.
+        stream = None
+        creator = None
+
+
+def _write_image(
+    raw: _RawWriter, image: Path, leadout: int, begin: Callable[[], bool], progress: ProgressFn, status: StatusFn
+) -> None:
+    if not begin():
+        raise InterruptedError
+    raw.PrepareMedia()
+    try:
+        raw.RequestedSectorType = _RAW_96
+        if leadout > raw.LastPossibleStartOfLeadout:
+            raise BurnError(TOO_LONG)
+        status("Burning music and song names")
+        raw.WriteMedia(open_stream(image))
+        progress(98)
+        status("Finishing the CD")
+    finally:
+        raw.ReleaseMedia()
+
+
+def _record_disc(
+    writer: _Writer,
+    tracks: list[Path],
+    sectors: int,
+    files: Sequence[str],
+    playlist: str,
+    token: CancelToken,
+    begin: Callable[[], bool],
+    progress: ProgressFn,
+    status: StatusFn,
+) -> str:
+    # Only fall back before preparing the drive. A write failure can leave a partial disc.
+    if token.is_set():
+        raise InterruptedError
+    try:
+        raw = _raw_writer(writer)
+    except pythoncom.com_error:
+        logger.exception("Windows could not prepare CD-Text")
+        raw = None
+    if raw is None:
+        _record(writer, tracks, sectors, begin, progress, status)
+        return _AUDIO_ONLY
+    status("Adding song names")
+    text = disc_text(files, playlist)
+    image, leadout = _raw_image(tracks, text, token)
+    if token.is_set():
+        raise InterruptedError
+    _write_image(raw, image, leadout, begin, progress, status)
+    if text.simplified:
+        return "Some names were shortened or adjusted to fit on the CD."
+    return ""
+
+
 def _record(
     writer: _Writer, tracks: list[Path], sectors: int, begin: Callable[[], bool], progress: ProgressFn, status: StatusFn
 ) -> None:
@@ -112,6 +218,7 @@ def burn_cd(
     begin: Callable[[], bool],
     progress: ProgressFn,
     status: StatusFn,
+    playlist: str = "Audio CD",
 ) -> ExportReport:
     """Stage every track privately before committing to the first write."""
     if not files or len(files) > 99:
@@ -148,9 +255,9 @@ def burn_cd(
                     raise BurnError(TOO_LONG)
                 tracks.append(path)
                 progress(50 * index / len(files))
-            _record(writer, tracks, sectors, begin, progress, status)
+            note = _record_disc(writer, tracks, sectors, files, playlist, token, begin, progress, status)
         progress(100)
-        return ExportReport(len(files), len(tracks), not_leveled=tuple(originals))
+        return ExportReport(len(files), len(tracks), not_leveled=tuple(originals), cd_note=note)
     except pythoncom.com_error as err:
         logger.exception("Windows CD recording failed")
         raise BurnError(

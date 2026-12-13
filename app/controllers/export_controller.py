@@ -210,6 +210,7 @@ class ExportController:
         on_success: Callable[[ExportReport], None],
         on_error: Callable[[Exception], None],
         is_shutting_down_fn: Callable[[], bool],
+        playlist: str,
     ) -> bool:
         """Serialize Stop and Close with the transition to irreversible writing."""
         token = self._new_job()
@@ -227,7 +228,7 @@ class ExportController:
             try:
                 if is_shutting_down_fn():
                     raise InterruptedError
-                return burn_cd(files, normalize, token, begin, on_progress, on_status)
+                return burn_cd(files, normalize, token, begin, on_progress, on_status, playlist)
             finally:
                 with self._burn_lock:
                     self._writing = False

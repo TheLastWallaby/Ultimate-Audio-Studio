@@ -14,6 +14,7 @@ A senior-friendly, linear-workflow desktop audio application designed for simple
   - Organize songs into multiple playlists.
   - Export playlists to USB drives.
   - To make an audio CD, insert a blank CD-R in a CD burner. **CD** is selected at startup. Click **Burn Audio CD**. Wait for **Your CD is ready** before removing it.
+  - Compatible burners add CD-Text automatically. Players that support CD-Text can show the playlist name, song titles and artists. Songs without a title use the file name.
 - **Automatic Updates on Launch**
   - Silently checks GitHub for new releases on startup.
   - Accessible update modal with live download progress bar.

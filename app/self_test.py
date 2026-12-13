@@ -50,14 +50,19 @@ def _check_cd_support() -> None:
     from win32com.client.dynamic import Dispatch
 
     from app.services.cd_burner import open_stream
+    from app.services.cd_text import disc_text
 
     writer = Dispatch("IMAPI2.MsftDiscFormat2TrackAtOnce")
     writer.ClientName = "Ultimate Audio Studio"
 
+    creator = Dispatch("IMAPI2.MsftRawCDImageCreator")
+    creator.ResultingImageType = 3
     with tempfile.TemporaryDirectory() as folder:
         sample = Path(folder) / "test.pcm"
-        sample.write_bytes(bytes(2352))
-        if open_stream(sample) is None:
+        sample.write_bytes(bytes(2352 * 300))
+        creator.AddTrack(0, open_stream(sample))
+        del creator
+        if not disc_text([str(sample)], "Test").symbols:
             raise RuntimeError("Could not open an audio CD track")
 
 

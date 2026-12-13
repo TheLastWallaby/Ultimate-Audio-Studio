@@ -23,6 +23,7 @@ class _Stream(Protocol):
 @pytest.fixture(autouse=True)
 def local_encoder(monkeypatch: pytest.MonkeyPatch) -> None:
     """Use the real encoder when installed. CI runs unit tests before fetching FFmpeg."""
+    monkeypatch.setattr(cd, "_raw_writer", lambda _writer: None)
     if Path(ffmpeg_path).is_file():
         return
 
@@ -92,6 +93,7 @@ def test_native_burn(studio: UltimateAudioStudio, tmp_path: Path) -> None:
         while not info.called and time.monotonic() < deadline:
             studio.root.update()
         assert info.call_args.args[1] == "Your CD is ready"
+        assert "music only" in info.call_args.args[2]
         launch.assert_not_called()
     assert [track[:4] for track in samples] == [b"\x02\0" * 2, b"\x01\0" * 2, b"\x02\0" * 2]
     assert all(len(track) == 300 * cd.SECTOR_BYTES and not any(track[4000:]) for track in samples)

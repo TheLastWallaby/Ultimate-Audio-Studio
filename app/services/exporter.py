@@ -64,6 +64,7 @@ class ExportReport:
     stopped: DriveProblem = ""
     issues: tuple[str, ...] = ()
     playlist_file: str = ""
+    cd_note: str = ""
 
 
 ReportFn = Callable[[ExportReport], None]

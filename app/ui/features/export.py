@@ -291,7 +291,7 @@ class ExportMixin(AppBase):
         if self.export_var.get() == "USB":
             self._export_to_usb(files, normalize, playlist or self.active_playlist_name, duration)
         else:
-            self._export_to_cd(files, normalize, duration)
+            self._export_to_cd(files, normalize, duration, playlist)
 
     def _export_to_usb(
         self, files: list[str], normalize: bool, playlist: str | None = None, duration: DurationFn | None = None
@@ -424,8 +424,11 @@ class ExportMixin(AppBase):
             clear_existing=clear_existing,
         )
 
-    def _export_to_cd(self, files: list[str], normalize: bool, duration: DurationFn | None = None) -> None:
+    def _export_to_cd(
+        self, files: list[str], normalize: bool, duration: DurationFn | None = None, playlist: str | None = None
+    ) -> None:
         """Check the destination on a worker before offering any changes."""
+        disc_title = playlist or self.active_playlist_name
         destination = self.export_var.get()
         self.btn_export.config(text="Checking CD...", state=tk.DISABLED)
         self.set_busy(True, "Checking space for your songs...")
@@ -438,7 +441,7 @@ class ExportMixin(AppBase):
             except OSError as err:
                 self._safe_after(0, self._cd_check_failed, err)
                 return
-            self._safe_after(0, self._cd_target_checked, files, normalize, target, destination)
+            self._safe_after(0, self._cd_target_checked, files, normalize, target, destination, disc_title)
 
         if task_mgr.submit_task(_worker, on_error=self._preflight_failed) is None:
             self._end_export("Nothing was exported.")
@@ -448,7 +451,9 @@ class ExportMixin(AppBase):
         logger.error("Temporary storage check failed: %s", err)
         show_friendly_error(self.root, err, "export")
 
-    def _cd_target_checked(self, files: list[str], normalize: bool, target: CdTarget, destination: str) -> None:
+    def _cd_target_checked(
+        self, files: list[str], normalize: bool, target: CdTarget, destination: str, disc_title: str
+    ) -> None:
         self.btn_export.config(text=self.export_label(), state=tk.NORMAL)
         self.set_busy(False)
         if self.export_var.get() != destination:
@@ -477,6 +482,7 @@ class ExportMixin(AppBase):
             normalize,
             on_progress=lambda pct: self._safe_after(0, self._update_export_progress, pct),
             on_status=lambda text: self._safe_after(0, self._cd_status, text),
+            playlist=disc_title,
             on_writing=lambda: self._safe_after(0, self._cd_writing),
             on_success=lambda report: self._safe_after(0, self._cd_export_success, report),
             on_error=lambda err: self._safe_after(0, self._cd_failed, err),
@@ -588,6 +594,8 @@ class ExportMixin(AppBase):
             return
         self._end_export("Your CD is ready. You can take it out now.")
         message = "You can take the CD out and play it now."
+        if report.cd_note:
+            message += f"\n\n{report.cd_note}"
         if problems:
             message += f"\n\n{problems}"
         dialogs.show_info(self.root, "Your CD is ready", message, button="Done", icon="💿")
