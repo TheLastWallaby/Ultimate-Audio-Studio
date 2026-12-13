@@ -305,28 +305,37 @@ def is_on_a_monitor(left: int, top: int, right: int, bottom: int) -> bool:
     return bool(user32.MonitorFromRect(ctypes.byref(rect), monitor_default_to_null))
 
 
-def kill_process_tree(proc: subprocess.Popen[bytes], timeout_sec: float = 15.0) -> None:
-    """Stop a process and every process it started, and wait until it has gone.
-
-    The packaged (one-file) app runs as two processes: the one that was started unpacks the app and
-    starts the second. Killing only the first would leave the second running with the .exe locked.
-    """
+def kill_process_tree(proc: subprocess.Popen[bytes], timeout_sec: float = 15.0) -> bool:
+    """Stop the updater and its children. Report whether the whole tree was stopped."""
+    deadline = time.monotonic() + timeout_sec
+    confirmed = os.name != "nt"
     if os.name == "nt":
         taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
-        try:
-            subprocess.run(
-                [str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
-                capture_output=True,
-                creationflags=CREATE_NO_WINDOW,
-                timeout=timeout_sec,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as err:
-            logger.warning("taskkill of process %s failed: %s", proc.pid, err)
-    with contextlib.suppress(OSError):
-        proc.kill()
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=timeout_sec)
+        for _ in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or proc.poll() is not None:
+                break
+            try:
+                subprocess.run(
+                    [str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    creationflags=CREATE_NO_WINDOW,
+                    timeout=remaining,
+                    check=True,
+                )
+            except (OSError, subprocess.SubprocessError) as err:
+                logger.warning("Could not stop process tree %s: %s", proc.pid, err)
+            else:
+                confirmed = True
+                break
+    try:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except (OSError, subprocess.TimeoutExpired) as err:
+        logger.error("Could not stop update process %s: %s", proc.pid, err)
+        return False
+    return confirmed
 
 
 _FILE_ATTRIBUTE_HIDDEN = 0x02

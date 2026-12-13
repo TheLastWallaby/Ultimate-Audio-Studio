@@ -227,6 +227,31 @@ def test_renaming_another_song_leaves_the_music_playing(studio: UltimateAudioStu
     assert sorted(p.name for p in (tmp_path / "lib").glob("*.mp3")) == ["playing.mp3", "renamed.mp3"]
 
 
+def test_rename_retries_a_temporary_windows_lock(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+    """A short-lived sharing violation should not require a second rename request."""
+    folder = tmp_path / "lib"
+    (song,) = _library(studio, folder, "song.mp3")
+    _select_row(studio, "song.mp3")
+    rename = studio.library_ctrl.rename_file
+    attempts = 0
+
+    def locked_once(path: str, name: str, lists: dict[str, list[str]]) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            err = PermissionError("busy")
+            err.winerror = 32
+            raise err
+        return rename(path, name, lists)
+
+    with patch.object(studio.library_ctrl, "rename_file", locked_once), patch.object(studio, "_write_song_title"):
+        studio._try_rename(song, "new.mp3", False)
+        assert Path(song).exists()
+        _pump(studio, lambda: (folder / "new.mp3").exists())
+    assert (folder / "new.mp3").read_bytes() == b"ID3" + bytes(64)
+    assert not Path(song).exists()
+
+
 def test_rename_that_windows_refuses_changes_nothing(studio: UltimateAudioStudio, tmp_path: Path) -> None:
     (song,) = _library(studio, tmp_path / "lib", "song.mp3")
     studio.playlists["My Playlist"].append(song)
@@ -1008,6 +1033,16 @@ def test_new_version_that_never_opens_is_stopped_and_rolled_back(tmp_path: Path)
     assert result.rolled_back
     assert app["current"].read_bytes() == b"OLD"
     assert "current version was kept" in result.message
+
+
+def test_failed_tree_shutdown_warns_even_when_rollback_succeeds(tmp_path: Path) -> None:
+    """A restored executable does not prove the failed update stopped."""
+    with _packaged_app(tmp_path, "timeout") as app:
+        app["kill"].return_value = False
+        result = updater.install_update(app["new"], "v9.9.9", exit_fn=_no_exit)
+    assert result.rolled_back
+    assert app["current"].read_bytes() == b"OLD"
+    assert "Restart your computer" in result.message
 
 
 def test_update_that_cannot_be_put_in_place_is_remembered_and_explained(tmp_path: Path) -> None:

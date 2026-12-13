@@ -62,6 +62,11 @@ _ONLINE_CONTEXTS: frozenset[ErrorContext] = frozenset({"download", "search"})
 # Evaluated in order; the first match wins.
 _RULES: tuple[_Rule, ...] = (
     _Rule(
+        re.compile("The Recycle Bin is unavailable", re.I),
+        "Songs Kept in Your Library",
+        "The app could not use the Recycle Bin. Your songs are safe. Restart the app and try again.",
+    ),
+    _Rule(
         re.compile(r"no audio output device|mixer not initiali[sz]ed|no available audio device", re.I),
         "No Speakers or Headphones Found",
         "The app could not find any speakers or headphones to play sound through.\n\n"

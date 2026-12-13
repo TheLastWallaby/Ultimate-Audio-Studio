@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from export_fixture import previous_export
 
 from app.controllers import library_controller
 from app.controllers.export_controller import ExportController
@@ -534,7 +535,7 @@ def test_usb_drive_is_inspected_for_an_earlier_export_and_its_free_space(tmp_pat
     controller = ExportController(None)
     folder = Path(controller.usb_playlist_folder(str(tmp_path), "Trip"))
     folder.mkdir()
-    (folder / "01 - Old.mp3").write_bytes(bytes(300))
+    previous_export(folder, "01 - Old.mp3", content=bytes(300))
     (folder / "holiday.jpg").write_bytes(bytes(50))  # the user's own file: not part of an export
 
     target = controller.inspect_usb_target(str(tmp_path), "Trip")
@@ -599,7 +600,7 @@ def test_usb_drive_unplugged_before_the_export_is_explained(studio: UltimateAudi
     assert studio.busy_reason() is None
 
 
-def test_usb_export_without_room_counts_the_old_songs_it_replaces(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+def test_usb_export_needs_space_while_keeping_the_previous_songs(studio: UltimateAudioStudio, tmp_path: Path) -> None:
     from app.controllers.export_controller import UsbTarget
 
     (song,) = _library(studio, tmp_path / "lib", "song.mp3")
@@ -621,8 +622,7 @@ def test_usb_export_without_room_counts_the_old_songs_it_replaces(studio: Ultima
         patch.object(studio.export_ctrl, "start_usb_export") as start,
     ):
         studio._usb_target_checked([song], False, "USB", str(tmp_path), "Trip", target)
-        studio._end_export("done")
-    assert start.call_args.kwargs["clear_existing"] is True
+    start.assert_not_called()
 
 
 def test_recycle_bin_work_for_deleted_songs_runs_on_a_worker(tmp_path: Path) -> None:

@@ -133,30 +133,28 @@ def _hide_path(path: str) -> None:
             ctypes.windll.kernel32.SetFileAttributesW(str(path), 0x02)  # FILE_ATTRIBUTE_HIDDEN
 
 
-def _trash_staged_file(staging_path: str, orig_path: str | None) -> None:
-    """Move a staged file back to its original location, then to the Recycle Bin.
-
-    Restoring it from the Recycle Bin later then returns it to the user's music folder under its
-    real name. If the original name has been reused meanwhile, the staged copy is trashed in place.
-    """
-    if not os.path.exists(staging_path):
-        return
-    target = staging_path
-    if orig_path and not os.path.exists(orig_path):
+def _trash_staged_file(staging_path: str | Path, orig_path: str | Path | None) -> bool:
+    """Recycle a staged file, preserving it for recovery if recycling is unavailable."""
+    staged = Path(staging_path)
+    if not staged.exists():
+        return False
+    if _send2trash is None:
+        logger.warning("Recycle Bin unavailable. Keeping %s in the undo folder.", staged)
+        return False
+    target = staged
+    if orig_path and not Path(orig_path).exists():
         try:
-            shutil.move(staging_path, orig_path)
-            target = orig_path
-        except OSError as e:
-            log_error(f"restore-before-trash failed for {staging_path}: {e}")
+            target = staged.rename(orig_path)
+        except OSError as err:
+            logger.warning("Could not restore %s before recycling: %s", staged, err)
     try:
-        if _send2trash:
-            _send2trash(target)
-        else:
-            os.remove(target)
-    except Exception as e:
-        log_error(f"flush_pending_trash: {e}")
+        _send2trash(str(target))
+    except OSError as err:
+        logger.warning("Could not recycle %s: %s", target, err)
+        return False
     with contextlib.suppress(OSError):
-        os.rmdir(os.path.dirname(staging_path))
+        staged.parent.rmdir()
+    return True
 
 
 # One staged delete: (original path, staging path, file name, [(playlist name, [positions])]).
@@ -333,15 +331,22 @@ class LibraryController:
             raise FileExistsError(f"A file named '{new_name}' already exists.")
 
         discard_orphan_backup(new)
-        os.replace(old, new)
-        # A trimmed song's untrimmed backup follows the song, so "Restore Original Song" keeps working.
         old_backup = Path(original_backup_path(old_path))
-        if old_backup.is_file():
-            try:
-                os.replace(old_backup, original_backup_path(new_path))
-            except OSError as err:
-                # The song itself is renamed; only 'Restore Original Song' is lost for it.
-                logger.warning("The trim backup %s could not follow its song: %s", old_backup.name, err)
+        new_backup = Path(original_backup_path(new_path))
+        # Move the backup first. A locked original must leave the playable song in place.
+        moving_backup = old_backup.is_file() and old_key != _path_key(new)
+        if moving_backup:
+            old_backup.rename(new_backup)
+        try:
+            os.replace(old, new)
+        except OSError as err:
+            if moving_backup:
+                try:
+                    new_backup.rename(old_backup)
+                except OSError as rollback:
+                    logger.error("Original retained at %s after rollback failed: %s", new_backup, rollback)
+                    raise OSError("The original song could not be put back") from err
+            raise
         self.invalidate_search_index(old_path)
         self.invalidate_search_index(new_path)
         for tracks in playlists.values():
@@ -352,6 +357,8 @@ class LibraryController:
 
     def stage_delete_with_undo(self, filepath: str, playlists: dict[str, list[str]]) -> str:
         """Stage one file for deletion (see ``stage_delete_many``); returns its file name."""
+        if _send2trash is None:
+            raise OSError("The Recycle Bin is unavailable")
         self.flush_pending_trash()
         return self._stage_one_delete(filepath, playlists)
 
@@ -363,6 +370,8 @@ class LibraryController:
         Returns the staged file names and ``(file name, error)`` for files that could not be moved
         (for example because another program has them open); those stay in the Library untouched.
         """
+        if _send2trash is None:
+            raise OSError("The Recycle Bin is unavailable")
         self.flush_pending_trash(background=True)
         staged: list[str] = []
         failed: list[tuple[str, OSError]] = []
@@ -370,8 +379,8 @@ class LibraryController:
             try:
                 staged.append(self._stage_one_delete(filepath, playlists))
             except OSError as e:
-                log_error(f"stage delete {filepath}: {e}")
-                failed.append((os.path.basename(filepath), e))
+                logger.warning("Could not stage %s: %s", filepath, e)
+                failed.append((Path(filepath).name, e))
         return staged, failed
 
     def _stage_one_delete(self, filepath: str, playlists: dict[str, list[str]]) -> str:
@@ -500,8 +509,8 @@ class LibraryController:
         for root_dir, _dirs, files in os.walk(undo_root, topdown=False):
             for name in files:
                 original_name = name[: -len(".undo")] if name.endswith(".undo") else name
-                _trash_staged_file(str(Path(root_dir) / name), str(library / original_name))
-                handled += 1
+                if _trash_staged_file(Path(root_dir) / name, library / original_name):
+                    handled += 1
             with contextlib.suppress(OSError):
                 Path(root_dir).rmdir()
         return handled

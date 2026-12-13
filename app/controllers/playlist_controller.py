@@ -32,6 +32,9 @@ class PlaylistLoadResult:
     restored_from_backup: bool = False  # the playlists come from the last copy that loaded correctly
     damaged_copy: Path | None = None  # where the unreadable file was kept for recovery
 
+    partial: bool = False
+    saving_blocked: bool = False
+
     @property
     def needs_notice(self) -> bool:
         return self.unreadable or self.restored_from_backup
@@ -53,24 +56,33 @@ def last_good_path(playlists_file: Path) -> Path:
     return playlists_file.with_name(playlists_file.name + LAST_GOOD_SUFFIX)
 
 
+class _MalformedPlaylists(ValueError):
+    def __init__(self, recovered: dict[str, list[str]]) -> None:
+        super().__init__("Some playlist entries could not be read")
+        self.recovered = recovered
+
+
 def _read_playlists(path: Path) -> dict[str, list[str]]:
     """Playlists stored in ``path``. Raises OSError or ValueError when the file cannot be used."""
     with path.open(encoding="utf-8") as f:
-        data = json.load(f)
+        data: object = json.load(f)
     if not isinstance(data, dict):
         raise ValueError(f"{path.name} does not hold a collection of playlists")
-    # Drop malformed entries instead of crashing later on non-list values.
-    return {
-        str(name): [t for t in tracks if isinstance(t, str) and t]
+    recovered = {
+        str(name): [t for t in tracks if isinstance(t, str) and t.strip() and "\x00" not in t]
         for name, tracks in data.items()
-        if isinstance(tracks, list)
+        if isinstance(name, str) and name.strip() and isinstance(tracks, list)
     }
+    if not recovered or recovered != data:
+        raise _MalformedPlaylists(recovered)
+    return recovered
 
 
 def _set_aside(path: Path) -> Path | None:
     """Move an unreadable playlists file out of the way, so the next save cannot overwrite it."""
     kept = path.with_name(f"{path.stem}.damaged-{time.strftime('%Y%m%d-%H%M%S')}{path.suffix}")
     try:
+        kept = unused_path(kept)
         path.replace(kept)
     except OSError as err:
         logger.error("Could not set the unreadable playlists file %s aside: %s", path, err)
@@ -146,6 +158,7 @@ class PlaylistController:
 
     def __init__(self, app: object) -> None:
         self.app = app
+        self._blocked_save: Path | None = None
         self.playlists: dict[str, list[str]] = {DEFAULT_PLAYLIST_NAME: []}
         self.active_playlist_name = DEFAULT_PLAYLIST_NAME
         self.playlist_index = 0
@@ -163,13 +176,19 @@ class PlaylistController:
         loaded: dict[str, list[str]] | None = None
         unreadable = False
         damaged_copy: Path | None = None
+        partial: dict[str, list[str]] = {}
+        self._blocked_save = None
         if path.exists():
             try:
                 loaded = _read_playlists(path)
             except (OSError, ValueError) as err:
                 logger.error("The playlists file %s could not be read: %s", path, err)
                 unreadable = True
+                if isinstance(err, _MalformedPlaylists):
+                    partial = err.recovered
                 damaged_copy = _set_aside(path)
+                if damaged_copy is None:
+                    self._blocked_save = path.absolute()
             else:
                 _keep_as_last_good(path)
 
@@ -184,14 +203,24 @@ class PlaylistController:
 
         # The default playlist is only made when there is none at all: added to every load, it came
         # back empty at each start after the user had renamed or deleted it.
-        self.playlists = loaded or {DEFAULT_PLAYLIST_NAME: []}
+        self.playlists = loaded or partial or {DEFAULT_PLAYLIST_NAME: []}
         self.active_playlist_name = next(iter(self.playlists))
-        return PlaylistLoadResult(unreadable=unreadable, restored_from_backup=restored, damaged_copy=damaged_copy)
+        return PlaylistLoadResult(
+            unreadable=unreadable,
+            restored_from_backup=restored,
+            damaged_copy=damaged_copy,
+            partial=bool(partial and not loaded),
+            saving_blocked=self._blocked_save is not None,
+        )
 
     def save(self, filepath: str | Path) -> bool:
         """Persist playlists to the JSON file atomically; False (after logging) when that failed."""
+        path = Path(filepath)
+        if self._blocked_save == path.absolute():
+            logger.warning("Preserving unreadable playlists in %s", path)
+            return False
         try:
-            atomic_save_json(filepath, self.playlists)
+            atomic_save_json(path, self.playlists)
         except (OSError, TypeError, ValueError) as err:
             logger.error("The playlists could not be saved to %s: %s", filepath, err)
             return False

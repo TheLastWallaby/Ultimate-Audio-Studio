@@ -469,7 +469,7 @@ def test_cd_export_says_when_a_track_could_not_be_levelled(tmp_path: Path) -> No
         exporter.cd_export_worker(str(cd), [str(song)], normalize=True, on_success=done.append)
 
     assert done == [ExportReport(total=1, exported=1, not_leveled=("song0.mp3",))]
-    assert [p.name for p in cd.iterdir()] == ["01 - song0.wav"]
+    assert sorted(p.name for p in cd.iterdir()) == ["00_UAS_export.json", "01 - song0.wav"]
 
 
 def test_export_summary_separates_skipped_songs_from_unlevelled_ones() -> None:
@@ -533,7 +533,9 @@ def test_unplugged_usb_drive_stops_the_export(tmp_path: Path) -> None:
 
     def _unplugged(_dest: Path) -> OSError:
         for entry in drive.iterdir():
-            entry.unlink()
+            for staged in entry.iterdir():
+                staged.unlink()
+            entry.rmdir()
         drive.rmdir()
         return OSError(21, "The device is not ready")
 
@@ -543,7 +545,7 @@ def test_unplugged_usb_drive_stops_the_export(tmp_path: Path) -> None:
     with patch("app.services.exporter.copy_file_atomic", side_effect=copy):
         exporter.usb_export_worker(str(drive), "Trip", _three_songs(tmp_path), on_success=done.append)
 
-    assert done == [ExportReport(total=3, exported=1, stopped="removed")]
+    assert done == [ExportReport(total=3, exported=0, stopped="removed")]
     assert len(attempts) == 2
 
 
@@ -603,11 +605,11 @@ def test_encoded_track_appears_only_when_complete(tmp_path: Path) -> None:
     assert not any(p.name.endswith(".partial") for p in drive.iterdir())
 
 
-def test_track_left_half_written_is_removed_by_the_next_export(tmp_path: Path) -> None:
+def test_unverified_partial_files_are_never_owned(tmp_path: Path) -> None:
     (tmp_path / "01 - Song.mp3.partial").write_bytes(b"cut off")
     (tmp_path / "notes.partial").write_bytes(b"not ours")
 
-    assert [Path(p).name for p in exporter.find_previous_export(str(tmp_path))] == ["01 - Song.mp3.partial"]
+    assert exporter.find_previous_export(str(tmp_path)) == []
 
 
 def test_full_cd_folder_stops_the_cd_export(tmp_path: Path) -> None:
@@ -633,7 +635,7 @@ def test_stopped_export_is_explained_in_plain_words() -> None:
 
 def test_unplugged_drive_is_not_offered_for_eject(studio: UltimateAudioStudio) -> None:
     with patch("app.ui.dialogs.show_warning") as warn, patch("app.ui.dialogs.ask_yes_no") as ask:
-        studio._usb_export_success(ExportReport(total=3, exported=1, stopped="removed"), "USB E", "E:\\")
+        studio._usb_export_success(ExportReport(total=3, exported=0, stopped="removed"), "USB E", "E:\\")
 
     assert warn.call_args[0][1] == "Export Stopped"
     ask.assert_not_called()

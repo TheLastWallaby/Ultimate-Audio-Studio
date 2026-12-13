@@ -640,12 +640,29 @@ class LibraryMixin(AppBase):
         is_loaded = _same_song(self.selected_file_path, old_path)
         if is_loaded:
             self.stop_audio()
-            time.sleep(0.05)  # let Windows release the file before it is renamed
 
+        self._try_rename(old_path, new_name, is_loaded)
+
+    def _try_rename(self, old_path: str, new_name: str, is_loaded: bool, attempt: int = 0) -> None:
+        if self._is_shutting_down:
+            return
+        sel = listbox_selection(self.listbox_lib)
+        if attempt and (
+            not sel
+            or sel[0] >= len(self.visible_files)
+            or not _same_song(old_path, self._library_row_path(self.visible_files[sel[0]]))
+            or self._replacing_song is not None
+            or is_loaded != _same_song(self.selected_file_path, old_path)
+        ):
+            self.set_status("The song was busy. Select it and try renaming it again.")
+            return
         try:
             new_path = self.library_ctrl.rename_file(old_path, new_name, self.playlists)
         except OSError as err:
-            logger.error("Could not rename %s: %s", old_name, err)
+            if getattr(err, "winerror", None) in (32, 33) and attempt < 5:
+                self._safe_after(80 * (attempt + 1), self._try_rename, old_path, new_name, is_loaded, attempt + 1)
+                return
+            logger.error("Could not rename %s: %s", old_path, err)
             show_friendly_error(self.root, err, "generic")
             return
         if _same_song(self._pending_library_song, old_path):

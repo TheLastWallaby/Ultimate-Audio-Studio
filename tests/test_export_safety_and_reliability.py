@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from export_fixture import previous_export
 
 from app import platform_utils
 from app.controllers import download_controller, update_controller
@@ -79,7 +80,7 @@ def test_usb_export_without_any_song_keeps_the_previous_export(tmp_path: Path) -
     drive = tmp_path / "drive"
     drive.mkdir()
     old = drive / "01 - Old Song.mp3"
-    old.write_bytes(b"old music")
+    previous_export(drive, old.name, content=b"old music")
     done: list[ExportReport] = []
 
     exporter.usb_export_worker(
@@ -93,7 +94,7 @@ def test_usb_export_without_any_song_keeps_the_previous_export(tmp_path: Path) -
 def test_usb_export_with_a_song_still_replaces_the_previous_export(tmp_path: Path) -> None:
     drive = tmp_path / "drive"
     drive.mkdir()
-    (drive / "01 - Old Song.mp3").write_bytes(b"old music")
+    previous_export(drive, "01 - Old Song.mp3", content=b"old music")
     song = tmp_path / "library" / "new.mp3"
     song.parent.mkdir()
     song.write_bytes(b"ID3" + bytes(64))
@@ -107,7 +108,7 @@ def test_cd_export_without_any_song_keeps_the_previous_tracks(tmp_path: Path) ->
     cd = tmp_path / "cd"
     cd.mkdir()
     old = cd / "01 - Old Song.wav"
-    old.write_bytes(b"old track")
+    previous_export(cd, old.name, content=b"old track")
 
     exporter.cd_export_worker(str(cd), [str(tmp_path / "gone.mp3")], clear_existing=True)
 
@@ -181,6 +182,16 @@ def test_cd_export_that_made_no_track_does_not_offer_to_burn(studio: UltimateAud
     info.assert_not_called()
     ask.assert_not_called()
     assert "ready" not in studio.status.cget("text").lower()
+
+
+def test_cd_cleanup_problem_does_not_offer_to_burn(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+    """An old track could make the disc play more than the new playlist."""
+    report = ExportReport(1, 1, issues=("Old.wav could not be removed.",))
+    with patch("app.ui.dialogs.show_warning") as warning, patch("app.ui.dialogs.ask_yes_no") as ask:
+        studio._cd_export_success(str(tmp_path), report)
+    assert "Old.wav" in warning.call_args.args[2]
+    assert "ready" not in studio.status.cget("text").lower()
+    ask.assert_not_called()
 
 
 def test_cd_export_stopped_by_a_full_disk_does_not_offer_to_burn(studio: UltimateAudioStudio, tmp_path: Path) -> None:

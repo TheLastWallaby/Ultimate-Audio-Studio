@@ -11,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from export_fixture import previous_export
+
 from app.config import DEFAULT_PLAYLIST_NAME, YT_CACHE_DIR, SettingsManager
 from app.controllers.library_controller import ImportResult, LibraryController
 from app.controllers.playlist_controller import PlaylistController, PlaylistLoadResult, last_good_path
@@ -312,7 +314,8 @@ def test_cd_export_stopped_before_it_began_keeps_the_previous_tracks(tmp_path: P
 def test_cd_export_removes_only_tracks_this_app_made(tmp_path: Path) -> None:
     cd = tmp_path / "cd"
     cd.mkdir()
-    for name in ("01 - Old.wav", "02 - Removed.wav", "Family Recording.wav", "my notes.txt"):
+    previous_export(cd, "01 - Old.wav", "02 - Removed.wav")
+    for name in ("Family Recording.wav", "my notes.txt"):
         (cd / name).write_bytes(b"x")
     done: list[exporter.ExportReport] = []
 
@@ -320,13 +323,13 @@ def test_cd_export_removes_only_tracks_this_app_made(tmp_path: Path) -> None:
         exporter.cd_export_worker(str(cd), [_make_song(tmp_path)], on_success=done.append, clear_existing=True)
 
     assert done == [exporter.ExportReport(total=1, exported=1)]
-    assert _names(cd) == ["01 - song0.wav", "Family Recording.wav", "my notes.txt"]
+    assert _names(cd) == ["00_UAS_export.json", "01 - song0.wav", "Family Recording.wav", "my notes.txt"]
 
 
 def test_cancelling_the_cd_length_question_removes_nothing(studio: UltimateAudioStudio, tmp_path: Path) -> None:
     cd = tmp_path / "cd"
     cd.mkdir()
-    (cd / "01 - Old.wav").write_bytes(b"x")
+    previous_export(cd, "01 - Old.wav")
     answers = iter(["clear", "no"])  # "Remove them and start fresh", then Cancel at the 80-minute question
 
     with (
@@ -339,13 +342,13 @@ def test_cancelling_the_cd_length_question_removes_nothing(studio: UltimateAudio
 
     start.assert_not_called()
     assert list(answers) == []  # both questions were asked
-    assert _names(cd) == ["01 - Old.wav"]
+    assert _names(cd) == ["00_UAS_export.json", "01 - Old.wav"]
 
 
 def test_cd_export_hands_the_removal_to_the_export_job(studio: UltimateAudioStudio, tmp_path: Path) -> None:
     cd = tmp_path / "cd"
     cd.mkdir()
-    (cd / "01 - Old.wav").write_bytes(b"x")
+    previous_export(cd, "01 - Old.wav")
     (cd / "my notes.txt").write_bytes(b"x")
 
     with (
@@ -359,7 +362,7 @@ def test_cd_export_hands_the_removal_to_the_export_job(studio: UltimateAudioStud
 
     assert "1 track(s)" in ask.call_args[0][2]  # the user's own file is not counted
     assert start.call_args.kwargs["clear_existing"] is True
-    assert _names(cd) == ["01 - Old.wav", "my notes.txt"]  # the window itself deletes nothing
+    assert _names(cd) == ["00_UAS_export.json", "01 - Old.wav", "my notes.txt"]  # the window itself deletes nothing
 
 
 # --- Replacing a Library song with an imported one -------------------------------------------------

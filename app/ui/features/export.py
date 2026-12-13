@@ -58,6 +58,7 @@ def export_problems(report: ExportReport, drive: str = "The USB drive") -> str:
             f"{len(report.not_leveled)} song(s) were exported at their original volume, because their "
             f"volume could not be evened out:\n{_listed(report.not_leveled)}"
         )
+    parts.extend(report.issues)
     return "\n\n".join(parts)
 
 
@@ -364,7 +365,7 @@ class ExportMixin(AppBase):
 
         est_bytes = self.export_ctrl.estimate_playlist_bytes(files, self._cached_duration_only, normalize)
         if target.free_bytes is not None:
-            free_bytes = target.free_bytes + (target.previous_bytes if clear_existing else 0)
+            free_bytes = target.free_bytes
             if free_bytes < est_bytes:
                 dialogs.show_warning(
                     self.root,
@@ -426,8 +427,7 @@ class ExportMixin(AppBase):
 
         # CD tracks are uncompressed, about 10 MB a minute: a full CD needs some 800 MB on this computer.
         needed = self.export_ctrl.estimate_cd_bytes(files, self._cached_duration_only)
-        freed = sum(Path(p).stat().st_size for p in previous if Path(p).is_file()) if clear_existing else 0
-        has_space, free_bytes = self.export_ctrl.check_usb_space(cd_folder, needed, freed)
+        has_space, free_bytes = self.export_ctrl.check_usb_space(cd_folder, needed)
         if not has_space:
             dialogs.show_warning(
                 self.root,
@@ -523,21 +523,21 @@ class ExportMixin(AppBase):
             return
         if report.stopped == "full":
             self._end_export("USB export stopped: the drive is full. Eject the drive before unplugging it.")
+        elif problems:
+            self._end_export("Some files need attention. Check the export message before unplugging the drive.")
         else:
             self._end_export("USB export finished. Eject the drive before unplugging it.")
         clean_pl = sanitize_filename(playlist or self.active_playlist_name or "Playlist")
+        playlist_file = report.playlist_file or f"00_{clean_pl}.m3u"
         if problems:
-            msg = (
-                f"Exported {report.exported} of {report.total} song(s) to the USB flash drive (with "
-                f"'00_{clean_pl}.m3u' playlist).\n\n{problems}"
-            )
+            msg = f"Exported {report.exported} of {report.total} song(s) to the USB flash drive.\n\n{problems}"
             dialogs.show_warning(self.root, "Export Finished with Some Problems", msg)
             title = "Eject USB Drive"
             question = "Would you like to safely eject the USB flash drive now so you can unplug it?"
         else:
             title = "Export Finished"
             question = (
-                f"Your playlist was copied to the USB flash drive, with a '00_{clean_pl}.m3u' playlist file "
+                f"Your playlist was copied to the USB flash drive, with a '{playlist_file}' playlist file "
                 "for car stereos and media players.\n\nBefore unplugging it, the drive should be ejected."
             )
         if dialogs.ask_yes_no(self.root, title, question, yes="Eject the drive now", no="Not now", icon="✅"):
@@ -567,6 +567,15 @@ class ExportMixin(AppBase):
                 "on your Desktop.",
             )
             return
+        if report.issues or report.skipped:
+            self._end_export("Check the CD folder before burning the disc.")
+            dialogs.show_warning(
+                self.root,
+                "Check the CD Tracks",
+                f"Prepared {report.exported} of {report.total} tracks. Check 'My_CD_Burn_Folder' on your Desktop "
+                f"before burning the disc.\n\n{problems}",
+            )
+            return
         self._end_export("CD files are ready on your Desktop in 'My_CD_Burn_Folder'.")
         warn_text = f"\n\nNote: {problems}" if problems else ""
 
@@ -578,7 +587,7 @@ class ExportMixin(AppBase):
             "1. Insert a blank CD-R.\n"
             "2. In Windows Media Player, click the 'Burn' tab (top right).\n"
             "3. Click the Burn options button and choose 'Audio CD'.\n"
-            "4. Drag all the songs from the CD folder into the Burn list.\n"
+            "4. Drag only the songs you want from the CD folder into the Burn list.\n"
             "5. Click 'Start burn'.\n\n"
             "Please do not use File Explorer's 'Send to' for this: it makes a data disc that most CD players cannot play."
         )

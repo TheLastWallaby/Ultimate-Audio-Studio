@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from export_fixture import previous_export
 
 from app import self_test
 from app.config import ffmpeg_path, is_valid_binary
@@ -189,8 +190,7 @@ class TestUsbExport(unittest.TestCase):
 
     def test_replacing_a_previous_export_keeps_other_files(self) -> None:
         with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dest:
-            for name in ("01 - Old.mp3", "02 - Removed.mp3", "00_Trip.m3u", "00_Trip.m3u8"):
-                Path(dest, name).write_bytes(b"x")
+            previous_export(Path(dest), "01 - Old.mp3", "02 - Removed.mp3", "00_Trip.m3u", "00_Trip.m3u8")
             Path(dest, "my notes.txt").write_text("keep me", encoding="utf-8")
             Path(dest, "Holiday Photo.jpg").write_bytes(b"x")
             songs = self._make_songs(src, 1)
@@ -199,12 +199,21 @@ class TestUsbExport(unittest.TestCase):
             self.assertEqual((done[0].exported, done[0].total), (1, 1))
             self.assertEqual(
                 sorted(os.listdir(dest)),
-                sorted(["01 - song0.mp3", "00_Trip.m3u", "00_Trip.m3u8", "my notes.txt", "Holiday Photo.jpg"]),
+                sorted(
+                    [
+                        "00_UAS_export.json",
+                        "01 - song0.mp3",
+                        "00_Trip (2).m3u",
+                        "00_Trip (2).m3u8",
+                        "my notes.txt",
+                        "Holiday Photo.jpg",
+                    ]
+                ),
             )
 
     def test_find_previous_export_ignores_user_files(self) -> None:
         with tempfile.TemporaryDirectory() as dest:
-            Path(dest, "01 - A.mp3").write_bytes(b"x")
+            previous_export(Path(dest), "01 - A.mp3")
             Path(dest, "Notes 01 - x.txt").write_bytes(b"x")
             Path(dest, "12 Days.mp3").write_bytes(b"x")
             found = [os.path.basename(p) for p in exporter.find_previous_export(dest)]
@@ -235,7 +244,7 @@ class TestUsbExport(unittest.TestCase):
                 app.active_playlist_name = "Trip"
                 folder = app.export_ctrl.usb_playlist_folder(drive, "Trip")
                 os.makedirs(folder)
-                Path(folder, "01 - Old.mp3").write_bytes(b"x")
+                previous_export(Path(folder), "01 - Old.mp3")
                 label = f"USB Drive: TEST ({drive}) [FAT32]"
                 app._usb_map = {label: drive}
                 app._usb_fs_map = {label: "FAT32"}

@@ -89,6 +89,14 @@ class PlaylistMixin(AppBase):
         """Tell the user that their playlists file was unreadable and what the app did about it."""
         if getattr(self, "_is_shutting_down", False):
             return
+        if result.saving_blocked:
+            dialogs.show_warning(
+                self.root,
+                "Playlist Changes Cannot Be Saved",
+                "Your playlist file could not be opened or moved to safety. Changes will be lost when you close the app. "
+                "Close other programs using the file, then restart the app before changing playlists.",
+            )
+            return
         if result.restored_from_backup:
             dialogs.show_warning(
                 self.root,
@@ -104,6 +112,14 @@ class PlaylistMixin(AppBase):
             if result.damaged_copy
             else ""
         )
+        if result.partial:
+            dialogs.show_warning(
+                self.root,
+                "Some Playlist Entries Could Not Be Opened",
+                "The songs we could read are still listed. Check your playlists and add any missing songs again."
+                + kept,
+            )
+            return
         dialogs.show_warning(
             self.root,
             "Playlists Could Not Be Opened",

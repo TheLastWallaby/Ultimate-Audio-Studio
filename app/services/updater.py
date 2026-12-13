@@ -507,17 +507,21 @@ def install_update(
         clear_pending_update()
         exit_fn(0)
 
+    stopped = True
     if outcome == "timeout":
         # Still running, but its window never came up: it is stuck. Leaving it would leave the user
         # with no working app (and an invisible process that blocks the next start), so it is stopped.
         logger.error("Update %s did not open its window within %ss; stopping it.", tag, start_timeout_sec)
-        kill_process_tree(proc)
+        stopped = kill_process_tree(proc)
     else:
         logger.error("Update %s exited before its window opened.", tag)
     restored = _restore_previous(current_exe, old_exe)
     clear_pending_update()
     _remember_failed_update(tag)
-    return InstallResult(_not_started_message(tag, restored, old_exe), rolled_back=restored)
+    message = _not_started_message(tag, restored, old_exe)
+    if not stopped:
+        message += "\n\nPart of the update may still be running. Restart your computer before opening the app again."
+    return InstallResult(message, rolled_back=restored)
 
 
 def _not_started_message(tag: str, restored: bool, old_exe: Path) -> str:
