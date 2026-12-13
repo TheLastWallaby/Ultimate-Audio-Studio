@@ -124,23 +124,19 @@ class SearchChoiceDialog:
         """Drain queued background callbacks on the main GUI thread."""
         if self._closed:
             return
-        while True:
+        while not self._closed:
             try:
                 cb, args = self._ui_queue.get_nowait()
             except queue.Empty:
                 break
             try:
                 cb(*args)
-            except Exception as e:
-                log_error(f"SearchChoiceDialog._drain_ui_queue: {e}")
+            except Exception:  # Last guard around a UI callback.
+                logger.exception("Search dialog callback failed")
             finally:
                 self._ui_queue.task_done()
-        if not self._closed:
-            try:
-                if self.win.winfo_exists():
-                    self._drain_timer = self.win.after(25, self._drain_ui_queue)
-            except Exception:
-                pass
+        if not self._closed and hasattr(self, "win") and self.win.winfo_exists():
+            self._drain_timer = self.win.after(25, self._drain_ui_queue)
 
     def _fit_and_center(self) -> None:
         """Make the window big enough for everything in it, then centre it over the parent."""
@@ -556,26 +552,26 @@ class SearchChoiceDialog:
                 text="Please click a song in the list first, then click Download.", fg=COLOR_STOP
             )
             return
+        chosen = self.results[idx]
+        self.chosen_item = chosen
+        self._close()
+        self.on_select(chosen)
+
+    def _close(self) -> None:
         self._closed = True
+        if self._drain_timer:
+            with contextlib.suppress(tk.TclError):
+                self.win.after_cancel(self._drain_timer)
+            self._drain_timer = None
         self._stop_preview(reset_status=False)
-        if 0 <= idx < len(self.results):
-            chosen = self.results[idx]
-            self.chosen_item = chosen
-            try:
-                self.win.grab_release()
-                self.win.destroy()
-            except Exception:
-                pass
-            self.on_select(chosen)
+        with contextlib.suppress(tk.TclError):
+            self.win.grab_release()
+        self.win.destroy()
 
     def _do_cancel(self) -> None:
-        self._closed = True
-        self._stop_preview(reset_status=False)
-        try:
-            self.win.grab_release()
-            self.win.destroy()
-        except Exception:
-            pass
+        if self._closed:
+            return
+        self._close()
         if self.on_cancel:
             self.on_cancel()
 

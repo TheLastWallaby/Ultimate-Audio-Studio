@@ -86,8 +86,6 @@ def publish_export(
     prior = _read(folder)
     listed = _listed(folder, prior)
     old = listed if replace else []
-    issues: list[str] = []
-    protected = {str(Path(name).absolute()).casefold() for name in sources}
     records = {} if replace else {p.name: prior[p.name] for p in listed}
     for file in files:
         if file.stat().st_size == 0:
@@ -112,6 +110,14 @@ def publish_export(
             except OSError as err:
                 logger.error("Could not roll back %s: %s", target, err)
         raise
+    return _retire_previous(old, prior, sources, stopping)
+
+
+def _retire_previous(
+    old: Sequence[Path], prior: dict[str, str], sources: Sequence[str], stopping: Callable[[], bool]
+) -> list[str]:
+    issues: list[str] = []
+    protected = {str(Path(name).absolute()).casefold() for name in sources}
     for path in old:
         if stopping():
             issues.append("The new songs were saved. Some earlier files were kept. Check the folder before playing it.")

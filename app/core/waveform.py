@@ -3,38 +3,23 @@
 from __future__ import annotations
 
 import array
+import logging
 import math
 import operator
-import os
 import subprocess
+import tempfile
 import threading
+import time
 import wave
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.config import CREATE_NO_WINDOW, ffmpeg_path, log_error
+from app.config import CREATE_NO_WINDOW, ffmpeg_path, run_ffmpeg
 from app.core.metadata import read_track_metadata
 
-
-def _samples_to_peaks(samples: Sequence[int], n_bars: int) -> list[float]:
-    """Normalize raw 16-bit PCM samples into n_bars normalized float peaks [0.0, 1.0]."""
-    if not samples:
-        return []
-    n_samples = len(samples)
-    peaks = []
-    for i in range(n_bars):
-        start = int(i * n_samples / n_bars)
-        end = int((i + 1) * n_samples / n_bars)
-        if start < end:
-            chunk = samples[start:end]
-            peaks.append(max(max(chunk), -min(chunk)))
-        else:
-            peaks.append(0)
-    max_p = max(peaks) if peaks else 0
-    if max_p <= 0:
-        return []
-    return [float(p) / float(max_p) for p in peaks]
+logger = logging.getLogger(__name__)
+SpawnCallback = Callable[[subprocess.Popen[bytes]], None]
 
 
 ANALYSIS_RATE_HZ = 4000
@@ -71,13 +56,21 @@ def measure_loudness_db(samples: Sequence[int], block_size: int) -> float | None
     n = len(samples)
     if n == 0 or block_size <= 0:
         return None
-    full_scale_sq = 32768.0 * 32768.0
-    blocks: list[float] = []
-    for start in range(0, n, block_size):
-        chunk = samples[start : start + block_size]
-        if len(chunk) < block_size // 2:
-            break
-        blocks.append(sum(map(operator.mul, chunk, chunk)) / (len(chunk) * full_scale_sq))
+    return _gated_loudness(
+        [
+            _mean_square(samples[start : start + block_size])
+            for start in range(0, n, block_size)
+            if n - start >= block_size // 2
+        ]
+    )
+
+
+def _mean_square(samples: Sequence[int]) -> float:
+    total: int = sum(map(operator.mul, samples, samples))
+    return total / (len(samples) * 32768.0 * 32768.0)
+
+
+def _gated_loudness(blocks: Sequence[float]) -> float | None:
     gated = [ms for ms in blocks if _mean_square_db(ms) > _ABSOLUTE_GATE_DB]
     if not gated:
         return None
@@ -86,47 +79,79 @@ def measure_loudness_db(samples: Sequence[int], block_size: int) -> float | None
     return round(_mean_square_db(sum(loud) / len(loud)), 2)
 
 
-def _analysis_from_samples(samples: Sequence[int], n_bars: int, rate: int, channels: int = 1) -> AudioAnalysis:
-    return AudioAnalysis(
-        peaks=_samples_to_peaks(samples, n_bars),
-        loudness_db=measure_loudness_db(samples, int(rate * channels * _BLOCK_SECONDS)),
-    )
+def _add_peaks(peaks: list[int], samples: Sequence[int], offset: int, total: int) -> None:
+    """Split each chunk at the same bar boundaries as a single full-length buffer."""
+    n = len(peaks)
+    start = 0
+    while start < len(samples):
+        index = ((offset + start + 1) * n - 1) // total
+        end = min(len(samples), (index + 1) * total // n - offset)
+        part = samples[start:end]
+        peaks[index] = max(peaks[index], max(part), -min(part))
+        start = end
 
 
-def _analysis_from_wav_file(audio_path: str, n_bars: int, cancel_event: threading.Event | None) -> AudioAnalysis | None:
-    """Analyse an uncompressed WAV file with the standard library: no FFmpeg, no audio device.
+def _normalize(peaks: list[int]) -> list[float]:
+    maximum = max(peaks, default=0)
+    return [value / maximum for value in peaks] if maximum else []
 
-    Uses the first channel, as 16-bit samples, at about ANALYSIS_RATE_HZ, read a second at a time so
-    a long recording never sits in memory. Returns None for anything ``wave`` cannot read (other
-    formats, compressed or floating-point WAV) or when cancelled.
-    """
-    samples = array.array("h")
+
+def _samples_to_peaks(samples: Sequence[int], n_bars: int) -> list[float]:
+    if not samples or n_bars <= 0:
+        return []
+    peaks = [0] * n_bars
+    _add_peaks(peaks, samples, 0, len(samples))
+    return _normalize(peaks)
+
+
+def _analyze_blocks(
+    blocks: Iterator[Sequence[int]], total: int, block_size: int, n_bars: int, cancel: threading.Event | None
+) -> AudioAnalysis:
+    """Keep only bar maxima and one mean square per loudness block."""
+    peaks = [0] * n_bars
+    energy: list[float] = []
+    offset = 0
+    for block in blocks:
+        if cancel and cancel.is_set():
+            return AudioAnalysis([], None)
+        if not block or offset + len(block) > total:
+            return AudioAnalysis([], None)
+        _add_peaks(peaks, block, offset, total)
+        if len(block) >= block_size // 2:
+            energy.append(_mean_square(block))
+        offset += len(block)
+    if offset != total:
+        return AudioAnalysis([], None)
+    return AudioAnalysis(_normalize(peaks), _gated_loudness(energy))
+
+
+def _wav_blocks(reader: wave.Wave_read, step: int, size: int) -> Iterator[Sequence[int]]:
+    width = reader.getsampwidth()
+    stride = reader.getnchannels() * width * step
+    while raw := reader.readframes(size * step):
+        if width == 1:
+            yield [(value - 128) << 8 for value in raw[::stride]]
+        else:
+            yield [
+                int.from_bytes(raw[i + width - 2 : i + width], "little", signed=True)
+                for i in range(0, len(raw) - width + 1, stride)
+            ]
+
+
+def _analysis_from_wav_file(path: Path, n_bars: int, cancel: threading.Event | None) -> AudioAnalysis | None:
+    """Read the first channel directly when no decoder or sound device is available."""
     try:
-        with wave.open(audio_path, "rb") as wf:
-            channels, width, rate = wf.getnchannels(), wf.getsampwidth(), wf.getframerate()
-            if channels < 1 or width < 1 or rate < 1:
+        with wave.open(str(path), "rb") as reader:
+            rate = reader.getframerate()
+            if rate < 1 or reader.getsampwidth() not in (1, 2, 3, 4):
                 return None
             step = max(1, rate // ANALYSIS_RATE_HZ)
-            stride = channels * width * step
-            while True:
-                if cancel_event and cancel_event.is_set():
-                    return None
-                block = wf.readframes(rate)
-                if not block:
-                    break
-                for offset in range(0, len(block) - width + 1, stride):
-                    if width == 1:  # 8-bit WAV is unsigned
-                        samples.append((block[offset] - 128) << 8)
-                    else:  # little-endian signed; the top two bytes give the 16-bit value
-                        samples.append(
-                            int.from_bytes(block[offset + width - 2 : offset + width], "little", signed=True)
-                        )
-    except (OSError, EOFError, wave.Error) as err:
-        log_error(f"analyze_audio (wav reader): {err}")
+            size = max(1, int((rate // step) * _BLOCK_SECONDS))
+            count = (reader.getnframes() + step - 1) // step
+            return _analyze_blocks(_wav_blocks(reader, step, size), count, size, n_bars, cancel)
+    except (OSError, EOFError, wave.Error, ValueError) as err:
+        logger.debug("Could not read WAV %s: %s", path.name, err)
         return None
-    if not samples:
-        return None
-    return _analysis_from_samples(samples, n_bars, rate // step)
 
 
 def analysis_timeout_sec(audio_path: str | Path) -> int:
@@ -137,165 +162,132 @@ def analysis_timeout_sec(audio_path: str | Path) -> int:
     return int(min(_ANALYSIS_TIMEOUT_MAX_SEC, max(_ANALYSIS_TIMEOUT_MIN_SEC, 15 + duration / 20)))
 
 
+def _wait_for_decoder(
+    proc: subprocess.Popen[bytes], timeout: int, cancel: threading.Event | None, on_spawn: SpawnCallback | None
+) -> bool:
+    deadline = time.monotonic() + timeout
+    try:
+        if on_spawn:
+            try:
+                on_spawn(proc)
+            except Exception:  # A caller's notification must not strand the decoder.
+                logger.exception("Waveform process notification failed")
+        while not (cancel and cancel.is_set()):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("Waveform decoding timed out after %s seconds", timeout)
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            try:
+                return proc.wait(timeout=min(0.2, remaining)) == 0
+            except subprocess.TimeoutExpired:
+                continue
+        return False
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def _decode_pcm(
+    path: Path, n_bars: int, timeout: int, cancel: threading.Event | None, on_spawn: SpawnCallback | None
+) -> AudioAnalysis | None:
+    args = [
+        str(ffmpeg_path),
+        "-nostdin",
+        "-threads",
+        "2",
+        "-i",
+        str(path),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        "1",
+        "-ar",
+        str(ANALYSIS_RATE_HZ),
+        "-f",
+        "s16le",
+        "-",
+    ]
+    # The header can be wrong on VBR files. Count decoded frames before assigning
+    # bars, without keeping two full copies of a long recording in RAM.
+    with tempfile.TemporaryFile() as pcm:
+        with subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=pcm, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
+        ) as proc:
+            if not _wait_for_decoder(proc, timeout, cancel, on_spawn):
+                return None
+        count = pcm.seek(0, 2) // 2
+        if not count:
+            return None
+        pcm.seek(0)
+        size = int(ANALYSIS_RATE_HZ * _BLOCK_SECONDS)
+        blocks = (array.array("h", chunk) for chunk in iter(lambda: pcm.read(2 * size), b""))
+        return _analyze_blocks(blocks, count, size, n_bars, cancel)
+
+
+def _mixer_analysis(path: Path, n_bars: int, cancel: threading.Event | None) -> AudioAnalysis | None:
+    import pygame
+
+    settings = pygame.mixer.get_init()
+    if not settings or settings[1] != -16 or path.stat().st_size >= 20 * 1024 * 1024:
+        return None
+    rate, _, channels = settings
+    try:
+        sound = pygame.mixer.Sound(str(path))
+        samples = memoryview(sound.get_raw()).cast("h")
+        size = max(1, int(rate * channels * _BLOCK_SECONDS))
+        blocks = (samples[i : i + size] for i in range(0, len(samples), size))
+        return _analyze_blocks(blocks, len(samples), size, n_bars, cancel)
+    except (pygame.error, ValueError) as err:
+        logger.debug("Mixer could not decode %s: %s", path.name, err)
+        return None
+
+
+def _decode_wav(path: Path, n_bars: int, timeout: int, cancel: threading.Event | None) -> AudioAnalysis | None:
+    with tempfile.TemporaryDirectory(prefix="uas-wave-") as folder:
+        wav = Path(folder) / "decoded.wav"
+        result = run_ffmpeg(
+            ["-y", "-i", str(path), "-vn", "-sn", "-dn", "-ac", "1", "-ar", str(ANALYSIS_RATE_HZ), str(wav)],
+            timeout=timeout,
+            ffmpeg_bin=ffmpeg_path,
+            cancel_event=cancel,
+        )
+        return _analysis_from_wav_file(wav, n_bars, cancel) if result.returncode == 0 else None
+
+
 def analyze_audio(
-    audio_path: str,
+    audio_path: str | Path,
     n_bars: int = 220,
     cancel_event: threading.Event | None = None,
-    on_process_spawned: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    on_process_spawned: SpawnCallback | None = None,
 ) -> AudioAnalysis:
-    """Decode a track once to produce waveform peaks and a loudness estimate.
-
-    Returns AudioAnalysis([], None) if the file cannot be decoded.
-    """
+    """Decode a track into normalized peaks and a loudness estimate on a worker."""
+    path = Path(audio_path)
     empty = AudioAnalysis([], None)
-    if not audio_path or not os.path.exists(audio_path):
+    if n_bars <= 0 or (cancel_event and cancel_event.is_set()) or not path.is_file():
         return empty
-    if cancel_event and cancel_event.is_set():
-        return empty
-    timeout = analysis_timeout_sec(audio_path)
-
-    # 1. Fast direct extraction via ffmpeg raw PCM pipe
-    proc = None
-    try:
-        cmd = [
-            ffmpeg_path,
-            "-nostdin",
-            "-threads",
-            "2",
-            "-i",
-            audio_path,
-            "-vn",
-            "-sn",
-            "-dn",
-            "-ac",
-            "1",
-            "-ar",
-            str(ANALYSIS_RATE_HZ),
-            "-f",
-            "s16le",
-            "-",
-        ]
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        if on_process_spawned:
-            try:
-                on_process_spawned(proc)
-            except Exception:
-                pass
-
-        try:
-            stdout_data, stderr_data = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            stdout_data, stderr_data = proc.communicate()
-            log_error(f"analyze_audio: ffmpeg pipe timed out on {audio_path}")
-
+    timeout = analysis_timeout_sec(path)
+    decoders: list[Callable[[], AudioAnalysis | None]] = [
+        lambda: _decode_pcm(path, n_bars, timeout, cancel_event, on_process_spawned)
+    ]
+    if path.suffix.lower() in (".wav", ".wave"):
+        decoders.append(lambda: _analysis_from_wav_file(path, n_bars, cancel_event))
+    decoders.extend(
+        (lambda: _mixer_analysis(path, n_bars, cancel_event), lambda: _decode_wav(path, n_bars, timeout, cancel_event))
+    )
+    for decode in decoders:
         if cancel_event and cancel_event.is_set():
-            return empty
-
-        if proc.returncode == 0 and stdout_data:
-            raw_bytes = stdout_data
-            even_len = len(raw_bytes) - (len(raw_bytes) % 2)
-            if even_len > 0:
-                samples = array.array("h", raw_bytes[:even_len])
-                result = _analysis_from_samples(samples, n_bars, ANALYSIS_RATE_HZ)
-                if result.peaks:
-                    return result
-        else:
-            err_msg = stderr_data.decode("utf-8", errors="ignore")[:300] if stderr_data else ""
-            if not (cancel_event and cancel_event.is_set()):
-                log_error(f"analyze_audio (ffmpeg pipe rc={proc.returncode}): {err_msg}")
-    except Exception as e:
-        if not (cancel_event and cancel_event.is_set()):
-            log_error(f"analyze_audio (ffmpeg pipe): {e}")
-
-    # 2. A WAV file can be read directly; this needs no FFmpeg and no audio device (the pygame
-    #    step below fails on a PC without sound output, such as a build server).
-    if audio_path.lower().endswith((".wav", ".wave")):
-        from_wav = _analysis_from_wav_file(audio_path, n_bars, cancel_event)
-        if from_wav is not None and from_wav.peaks:
-            return from_wav
-
-    # 3. In-process Pygame Sound extraction (zero external dependencies, memory safe)
-    try:
-        if os.path.exists(audio_path) and os.path.getsize(audio_path) < 20 * 1024 * 1024:
-            import pygame
-
-            if not pygame.mixer.get_init():
-                pygame.mixer.init()
-            mixer_rate, _fmt, mixer_channels = pygame.mixer.get_init()
-            snd = pygame.mixer.Sound(audio_path)
-            raw = snd.get_raw()
-            del snd
-            even_len = len(raw) - (len(raw) % 2)
-            if even_len > 0:
-                samples = array.array("h", raw[:even_len])
-                result = _analysis_from_samples(samples, n_bars, mixer_rate, mixer_channels)
-                if result.peaks:
-                    return result
-    except Exception as e:
-        log_error(f"analyze_audio (pygame fallback): {e}")
-
-    # 4. Resilient temp WAV extraction via ffmpeg + standard library wave
-    import tempfile
-
-    tmp_wav = None
-    try:
-        fd, tmp_wav = tempfile.mkstemp(suffix=".wav")
-        os.close(fd)
-        cmd = [
-            ffmpeg_path,
-            "-nostdin",
-            "-y",
-            "-i",
-            audio_path,
-            "-vn",
-            "-sn",
-            "-dn",
-            "-ac",
-            "1",
-            "-ar",
-            str(ANALYSIS_RATE_HZ),
-            "-f",
-            "wav",
-            tmp_wav,
-        ]
-        res = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            creationflags=CREATE_NO_WINDOW,
-            timeout=timeout,
-        )
-        if res.returncode == 0 and os.path.exists(tmp_wav) and os.path.getsize(tmp_wav) > 44:
-            with wave.open(tmp_wav, "rb") as wf:
-                raw_bytes = wf.readframes(wf.getnframes())
-            even_len = len(raw_bytes) - (len(raw_bytes) % 2)
-            if even_len > 0:
-                samples = array.array("h", raw_bytes[:even_len])
-                result = _analysis_from_samples(samples, n_bars, ANALYSIS_RATE_HZ)
-                if result.peaks:
-                    return result
-        elif res.returncode != 0:
-            err_msg = res.stderr.decode("utf-8", errors="ignore")[:300] if res.stderr else ""
-            log_error(f"analyze_audio (temp wav rc={res.returncode}): {err_msg}")
-    except Exception as e:
-        log_error(f"analyze_audio (temp wav fallback): {e}")
-    finally:
-        if tmp_wav and os.path.exists(tmp_wav):
-            try:
-                os.remove(tmp_wav)
-            except Exception:
-                pass
-
-    # A pydub step used to follow here. It needed FFmpeg for everything except WAV, which step 2
-    # now reads directly, and it ran without a time limit; a song nothing can read has no waveform.
+            break
+        try:
+            result = decode()
+        except subprocess.TimeoutExpired:
+            break
+        except (OSError, ValueError) as err:
+            logger.debug("Waveform decoder unavailable for %s: %s", path.name, err)
+            continue
+        if result is not None and not (cancel_event and cancel_event.is_set()):
+            return result
     return empty
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import queue
 import sys
 import threading
@@ -35,10 +36,13 @@ from app.ui.theme import (
     TEXT_MEDIUM,
 )
 
+logger = logging.getLogger(__name__)
 _BUSY_RETRY_MS = 3000
 
 
 class UpdateDialog(tk.Toplevel):
+    _restart_timer: str | None = None
+
     def __init__(
         self,
         parent: tk.Misc,
@@ -294,7 +298,7 @@ class UpdateDialog(tk.Toplevel):
             # Never restart in the middle of a download/export; retry once the work is finished.
             self.btn_action.config(state=tk.DISABLED, text="Waiting...")
             self.lbl_status.config(text=f"The update will install as soon as {busy} finishes...")
-            self.after(_BUSY_RETRY_MS, self._restart_now)
+            self._restart_timer = self.after(_BUSY_RETRY_MS, self._restart_now)
             return
         self.btn_action.config(state=tk.DISABLED, text="Restarting...")
         self.btn_cancel.config(state=tk.DISABLED)
@@ -304,7 +308,7 @@ class UpdateDialog(tk.Toplevel):
             try:
                 self.prepare_restart_fn()
             except Exception as e:
-                log_error(f"Update prepare_restart failed: {e}")
+                logger.exception("Update prepare_restart failed: %s", e)
 
         def _hide_windows() -> None:
             # The old version waits here until the new one is up; nothing should look frozen meanwhile.
@@ -323,9 +327,11 @@ class UpdateDialog(tk.Toplevel):
 
     def _close(self) -> None:
         self._closed = True
-        if self._drain_timer:
-            with contextlib.suppress(tk.TclError):
-                self.after_cancel(self._drain_timer)
+        for timer in (self._drain_timer, self._restart_timer):
+            if timer:
+                with contextlib.suppress(tk.TclError):
+                    self.after_cancel(timer)
+        self._drain_timer = self._restart_timer = None
         with contextlib.suppress(tk.TclError):
             self.grab_release()
         self.destroy()

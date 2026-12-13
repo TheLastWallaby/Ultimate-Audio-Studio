@@ -126,10 +126,8 @@ def _search_dialog(root: tk.Tk, engine: MagicMock) -> Iterator[SearchChoiceDialo
     try:
         yield dialog
     finally:
-        # The closed dialog's last queue timer would otherwise fire on a window that is gone.
-        for timer in (dialog._drain_timer, dialog._preview_poll_job):
-            if timer:
-                root.after_cancel(timer)
+        if not dialog._closed:
+            dialog._do_cancel()
 
 
 def test_cancelling_the_search_dialog_leaves_the_music_playing(root: tk.Tk) -> None:
@@ -517,6 +515,10 @@ def _in_dialog(root: tk.Tk, *steps: Callable[[tk.Toplevel], None]) -> None:
         dialog = _dialog()
         if dialog is None:
             return
+        if index == 0:
+            dialog.bind(
+                "<Destroy>", lambda event: root.after_cancel(watchdog) if event.widget is dialog else None, add="+"
+            )
         steps[index](dialog)
         if index + 1 < len(steps):
             root.after(100, _run, index + 1)
@@ -527,7 +529,7 @@ def _in_dialog(root: tk.Tk, *steps: Callable[[tk.Toplevel], None]) -> None:
             dialog.destroy()
 
     root.after(150, _run, 0)
-    root.after(5000, _give_up)
+    watchdog = root.after(5000, _give_up)
 
 
 def _type(text: str) -> Callable[[tk.Toplevel], None]:

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import tkinter as tk
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from app.config import format_time
@@ -24,6 +26,21 @@ if TYPE_CHECKING:
     from app.ui.features.base import AppBase
 
 
+@dataclass(frozen=True, slots=True)
+class _Frame:
+    width: int
+    height: int
+    start: float
+    end: float
+    needle: float
+
+    def color(self, x: float) -> str:
+        """Return the bar color at a position in the current clip."""
+        if not self.start <= x <= self.end:
+            return "#94a3b8"
+        return COLOR_PLAY if x <= self.needle else COLOR_ACCENT
+
+
 class WaveformView:
     """Manages waveform drawing, marker handles, needle updates, and zoom toggling on a Tkinter Canvas."""
 
@@ -34,6 +51,7 @@ class WaveformView:
         self.app = app
         self._resize_timer: str | None = None
         self._bar_colors: list[str] = []
+        self._last_frame: _Frame | None = None
         self._last_sig: tuple[object, ...] | None = None
 
         self.canvas.bind("<Configure>", self._on_configure)
@@ -44,11 +62,9 @@ class WaveformView:
 
     def _on_configure(self, _event: tk.Event[tk.Misc] | None = None) -> None:
         if self._resize_timer:
-            try:
+            with contextlib.suppress(tk.TclError):
                 self.app.root.after_cancel(self._resize_timer)
-            except Exception:
-                pass
-        self._resize_timer = self.app.root.after(80, lambda: self.render(full_redraw=True))
+        self._resize_timer = self.app.root.after(80, self.render)
 
     def get_bounds(self) -> tuple[float, float]:
         return get_waveform_bounds(
@@ -94,194 +110,131 @@ class WaveformView:
             self.canvas.config(cursor="")
 
     def render(self, full_redraw: bool = False) -> None:
-        c = self.canvas
-        w = c.winfo_width()
-        if w <= 1:
-            w = 400
-        h = c.winfo_height()
-        if h <= 1:
-            h = 90
-
-        mid_y = h / 2.0
-        # Marker handle half-width and height grow with Text Size (easier to see and grab).
-        hw, hh = scaled_px(c, 8), scaled_px(c, 12)
-        dur = max(0.1, self.app.track_duration)
-        s_time = self.app.clip_start_sec
-        e_time = self.app.clip_end_sec
-        curr_pos = (
+        """Rebuild the ruler and bars only when the visible audio or geometry changes."""
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        w, h = w if w > 1 else 400, h if h > 1 else 90
+        position = (
             self.app._current_play_seconds()
-            if (self.app.is_playing_main or self.app.is_playing_playlist)
-            else float(self.app.scale_progress.get() if hasattr(self.app, "scale_progress") else 0.0)
+            if self.app.is_playing_main or self.app.is_playing_playlist
+            else float(self.app.scale_progress.get())
         )
-
-        xs = self.time_to_x(s_time, w)
-        xe = self.time_to_x(e_time, w)
-        xp = self.time_to_x(curr_pos, w)
-
-        has_peaks = bool(self.app._current_peaks and any(p > 0.001 for p in self.app._current_peaks))
-        current_sig = (
+        bounds = self.get_bounds()
+        frame = _Frame(
             w,
             h,
-            id(self.app._current_peaks),
-            len(self.app._current_peaks),
-            has_peaks,
-            bool(getattr(self.app, "waveform_zoomed", False)),
-            round(self.app.clip_start_sec, 2),
-            round(self.app.clip_end_sec, 2),
+            time_to_waveform_x(self.app.clip_start_sec, w, *bounds),
+            time_to_waveform_x(self.app.clip_end_sec, w, *bounds),
+            time_to_waveform_x(position, w, *bounds),
         )
+        peaks = self.app._current_peaks
+        message = "" if any(p > 0.001 for p in peaks) else self._placeholder()
+        signature = (w, h, bounds, self.app.track_duration, self.app.waveform_zoomed, tuple(peaks), message)
+        previous = self._last_frame
+        if full_redraw or signature != self._last_sig or previous is None or not self.canvas.find_withtag("needle"):
+            self._draw(frame, message)
+            self._last_sig = signature
+        elif frame != previous:
+            self._move(frame, previous)
+        self._last_frame = frame
 
-        if full_redraw or self._last_sig != current_sig or not c.find_withtag("needle"):
-            c.delete("all")
-            self._last_sig = current_sig
-            self._bar_colors = []
+    def _placeholder(self) -> str:
+        if not self.app.selected_file_path:
+            return "Click a song in your Library to play and trim audio"
+        if self.app._waveform_loading or not self.app._waveform_queue.empty():
+            return "Analyzing audio waveform..."
+        return "Waveform preview unavailable for this track"
 
-            # Shaded clip active zone
-            c.create_rectangle(0, 0, xs, h, fill="#f1f5f9", outline="", tags="bg_left")
-            c.create_rectangle(xs, 0, xe, h, fill="#e0f2fe", outline="", tags="bg_mid")
-            c.create_rectangle(xe, 0, w, h, fill="#f1f5f9", outline="", tags="bg_right")
-
-            # Centerline
-            c.create_line(0, mid_y, w, mid_y, fill=BORDER_MAIN, tags="centerline")
-
-            # Time Ruler with tick marks
-            z_start, z_end = self.get_bounds()
-            span = max(0.01, z_end - z_start)
-            if span <= 20:
-                step = 2.0
-            elif span <= 60:
-                step = 5.0
-            elif span <= 120:
-                step = 10.0
-            elif span <= 300:
-                step = 30.0
-            elif span <= 600:
-                step = 60.0
-            else:
-                step = 120.0
-
-            curr_t = math.ceil(z_start / step) * step
-            while curr_t <= z_end:
-                tx = self.time_to_x(curr_t, w)
-                if 22 <= tx <= w - 22:
-                    c.create_line(tx, h - 6, tx, h, fill="#cbd5e1", width=1, tags="ruler")
-                    c.create_text(
-                        tx,
-                        h - 7,
-                        text=format_time(curr_t),
-                        fill="#475569",
-                        font=FONT_WAVE_RULER,
-                        anchor="s",
-                        tags="ruler",
-                    )
-                curr_t += step
-
-            # Mirrored Peak Bars
-            if has_peaks:
-                n = len(self.app._current_peaks)
-                bar_w = max(1.0, (w / n))
-                for i in range(n):
-                    t_bar = z_start + (i / n) * span
-                    peak_idx = int((t_bar / dur) * len(self.app._current_peaks))
-                    peak_idx = max(0, min(len(self.app._current_peaks) - 1, peak_idx))
-                    p = self.app._current_peaks[peak_idx]
-                    bx = i * bar_w
-                    bh = max(2.0, p * (mid_y - 6))
-                    if bx < xs or bx > xe:
-                        color = "#94a3b8"  # Muted slate outside clip
-                    elif bx <= xp:
-                        color = COLOR_PLAY  # Played green
-                    else:
-                        color = COLOR_ACCENT  # Active ocean blue inside clip
-                    self._bar_colors.append(color)
-                    c.create_rectangle(
-                        bx,
-                        mid_y - bh,
-                        bx + max(1, bar_w - 1),
-                        mid_y + bh,
-                        fill=color,
-                        outline="",
-                        tags=("bars", f"bar_{i}"),
-                    )
-            else:
-                if not self.app.selected_file_path:
-                    msg = "Click a song in your Library to play and trim audio"
-                elif getattr(self.app, "_waveform_loading", False) or (
-                    getattr(self.app, "_waveform_queue", None) and not self.app._waveform_queue.empty()
-                ):
-                    msg = "Analyzing audio waveform..."
-                else:
-                    msg = "Waveform preview unavailable for this track"
-                c.create_text(w / 2, mid_y, text=msg, fill=TEXT_MUTED, font=FONT_BODY, tags="loading")
-
-            # Zoom indicator badge on canvas
-            if getattr(self.app, "waveform_zoomed", False):
-                c.create_text(
-                    w - 6, 4, text="🔍 Zoomed View", fill="#0369a1", font=FONT_SMALL_BOLD, anchor="ne", tags="zoom_tag"
+    def _draw_ruler(self, w: int, h: int) -> None:
+        start, end = self.get_bounds()
+        span = end - start
+        step = next((tick for limit, tick in ((20, 2), (60, 5), (120, 10), (300, 30), (600, 60)) if span <= limit), 120)
+        # A long recording must not create thousands of overlapping time labels.
+        step *= max(1, math.ceil(span * 55 / (w * step)))
+        for tick in range(math.ceil(start / step) * step, math.floor(end) + 1, step):
+            x = time_to_waveform_x(tick, w, start, end)
+            if 22 <= x <= w - 22:
+                self.canvas.create_line(x, h - 6, x, h, fill="#cbd5e1", width=1, tags="ruler")
+                self.canvas.create_text(
+                    x, h - 7, text=format_time(tick), fill="#475569", font=FONT_WAVE_RULER, anchor="s", tags="ruler"
                 )
 
-            # Start Marker Line & Top Handle (Blue)
-            c.create_line(xs, 0, xs, h, fill="#2563eb", width=2, tags="marker_s_line")
-            c.create_polygon(xs, 0, xs - hw, hh, xs + hw, hh, fill="#2563eb", tags="marker_s_poly")
-
-            # End Marker Line & Top Handle (Red)
-            c.create_line(xe, 0, xe, h, fill="#dc2626", width=2, tags="marker_e_line")
-            c.create_polygon(xe, 0, xe - hw, hh, xe + hw, hh, fill="#dc2626", tags="marker_e_poly")
-
-            # Playhead Needle (Dark Slate with Red Knob)
-            c.create_line(xp, 0, xp, h, fill="#0f172a", width=2, tags="needle")
-            c.create_oval(
-                xp - 5, mid_y - 5, xp + 5, mid_y + 5, fill="#dc2626", outline="#ffffff", width=1.5, tags="knob"
+    def _draw_bars(self, frame: _Frame) -> None:
+        start, end = self.get_bounds()
+        peaks = self.app._current_peaks
+        n = len(peaks)
+        mid = frame.height / 2
+        width = frame.width / n
+        duration = max(0.1, self.app.track_duration)
+        for index in range(n):
+            time = start + (index / n) * (end - start)
+            peak = peaks[min(n - 1, int(time * n / duration))]
+            x = index * width
+            height = max(2.0, peak * (mid - 6))
+            color = frame.color(x)
+            self._bar_colors.append(color)
+            self.canvas.create_rectangle(
+                x,
+                mid - height,
+                x + max(1, width - 1),
+                mid + height,
+                fill=color,
+                outline="",
+                tags=("bars", f"bar_{index}"),
             )
+
+    def _draw(self, frame: _Frame, message: str) -> None:
+        c = self.canvas
+        w, h = frame.width, frame.height
+        mid = h / 2
+        c.delete("all")
+        self._bar_colors.clear()
+        for tag, color in (("bg_left", "#f1f5f9"), ("bg_mid", "#e0f2fe"), ("bg_right", "#f1f5f9")):
+            c.create_rectangle(0, 0, 0, 0, fill=color, outline="", tags=tag)
+        c.create_line(0, mid, w, mid, fill=BORDER_MAIN, tags="centerline")
+        self._draw_ruler(w, h)
+        if message:
+            c.create_text(w / 2, mid, text=message, fill=TEXT_MUTED, font=FONT_BODY, tags="loading")
         else:
-            # Fast incremental update
-            c.coords("bg_left", 0, 0, xs, h)
-            c.coords("bg_mid", xs, 0, xe, h)
-            c.coords("bg_right", xe, 0, w, h)
+            self._draw_bars(frame)
+        if self.app.waveform_zoomed:
+            c.create_text(
+                w - 6,
+                4,
+                text="\U0001f50d Zoomed View",
+                fill="#0369a1",
+                font=FONT_SMALL_BOLD,
+                anchor="ne",
+                tags="zoom_tag",
+            )
+        for key, color in (("s", "#2563eb"), ("e", "#dc2626")):
+            c.create_line(0, 0, 0, h, fill=color, width=2, tags=f"marker_{key}_line")
+            c.create_polygon(0, 0, 0, 0, 0, 0, fill=color, tags=f"marker_{key}_poly")
+        c.create_line(0, 0, 0, h, fill="#0f172a", width=2, tags="needle")
+        c.create_oval(0, 0, 0, 0, fill="#dc2626", outline="#ffffff", width=1.5, tags="knob")
+        self._move(frame, None)
 
-            c.coords("marker_s_line", xs, 0, xs, h)
-            c.coords("marker_s_poly", xs, 0, xs - hw, hh, xs + hw, hh)
-
-            c.coords("marker_e_line", xe, 0, xe, h)
-            c.coords("marker_e_poly", xe, 0, xe - hw, hh, xe + hw, hh)
-
+    def _move(self, frame: _Frame, previous: _Frame | None) -> None:
+        c = self.canvas
+        h = frame.height
+        if previous is None or (frame.start, frame.end) != (previous.start, previous.end):
+            c.coords("bg_left", 0, 0, frame.start, h)
+            c.coords("bg_mid", frame.start, 0, frame.end, h)
+            c.coords("bg_right", frame.end, 0, frame.width, h)
+            hw, hh = scaled_px(c, 8), scaled_px(c, 12)
+            for key, x in (("s", frame.start), ("e", frame.end)):
+                c.coords(f"marker_{key}_line", x, 0, x, h)
+                c.coords(f"marker_{key}_poly", x, 0, x - hw, hh, x + hw, hh)
+        if previous is None or frame.needle != previous.needle:
+            xp = frame.needle
             c.coords("needle", xp, 0, xp, h)
-            c.coords("knob", xp - 5, mid_y - 5, xp + 5, mid_y + 5)
-
-            if getattr(self.app, "waveform_zoomed", False):
-                if not c.find_withtag("zoom_tag"):
-                    c.create_text(
-                        w - 6,
-                        4,
-                        text="🔍 Zoomed View",
-                        fill="#0369a1",
-                        font=FONT_SMALL_BOLD,
-                        anchor="ne",
-                        tags="zoom_tag",
-                    )
-                else:
-                    c.coords("zoom_tag", w - 6, 4)
-            else:
-                c.delete("zoom_tag")
-
-            if has_peaks and not self.app._progress_dragging:
-                n = len(self.app._current_peaks)
-                bar_w = max(1.0, (w / n))
-                if len(self._bar_colors) != n:
-                    self._bar_colors = [""] * n
-                for i in range(n):
-                    bx = i * bar_w
-                    if bx < xs or bx > xe:
-                        color = "#94a3b8"
-                    elif bx <= xp:
-                        color = COLOR_PLAY
-                    else:
-                        color = COLOR_ACCENT
-                    if self._bar_colors[i] != color:
-                        c.itemconfig(f"bar_{i}", fill=color)
-                        self._bar_colors[i] = color
-
-            c.tag_raise("needle")
-            c.tag_raise("knob")
+            c.coords("knob", xp - 5, h / 2 - 5, xp + 5, h / 2 + 5)
+        if previous is not None and self._bar_colors:
+            width = frame.width / len(self._bar_colors)
+            for index, old in enumerate(self._bar_colors):
+                color = frame.color(index * width)
+                if old != color:
+                    c.itemconfig(f"bar_{index}", fill=color)
+                    self._bar_colors[index] = color
 
     def on_click(self, event: tk.Event[tk.Misc]) -> None:
         if not self.app.selected_file_path or self.app.track_duration <= 0:

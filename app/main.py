@@ -565,69 +565,40 @@ class UltimateAudioStudio(
         self.on_close()
 
     def on_close(self) -> None:
+        """Stop workers and discard all callbacks owned by the closing Tk interpreter."""
+        if self._is_shutting_down:
+            return
         self._is_shutting_down = True
+        self._active_waveform_cancel.set()
+        proc = self._active_waveform_proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError as err:
+                logger.warning("Could not stop waveform decoder: %s", err)
         self.download_ctrl.cancel()
         self.export_ctrl.cancel()
         self.update_ctrl.cancel_staging()
         task_mgr.shutdown(wait=False, cancel_futures=True)
         network_task_mgr.shutdown(wait=False, cancel_futures=True)
         self._teardown_drag_and_drop()
-        if hasattr(self, "_waveform_queue"):
-            try:
-                self._waveform_queue.put_nowait(None)
-            except Exception:
-                pass
-        if hasattr(self, "_art_queue"):
-            try:
-                self._art_queue.put_nowait(None)
-            except Exception:
-                pass
+        self._waveform_queue.put_nowait(None)
+        self._art_queue.put_nowait(None)
         self._save_settings()
         self.save_playlists()
-        if hasattr(self, "library_ctrl"):
-            try:
-                self.library_ctrl.flush_pending_trash()
-            except Exception:
-                pass
+        try:
+            self.library_ctrl.flush_pending_trash()
+        except OSError as err:
+            logger.warning("Could not finish recycling staged songs: %s", err)
         cache_mgr.flush()
         self._release_audio_file()
-        try:
-            pygame.quit()
-        except Exception:
-            pass
-        for timer_attr in (
-            "_drain_timer",
-            "_monitor_timer",
-            "_selection_debounce_timer",
-            "_resize_timer",
-            "_timer_check_ffmpeg",
-            "_timer_update_check",
-            "_timer_watch_library",
-            "_timer_hotplug_debounce",
-            "_timer_settings_save",
-            "_search_debounce_timer",
-            "_undo_timer",
-            "_timer_status_flash",
-            "_pl_skip_timer",
-        ):
-            tid = getattr(self, timer_attr, None)
-            if tid:
-                try:
-                    self.root.after_cancel(tid)
-                except Exception:
-                    pass
-                setattr(self, timer_attr, None)
-
-        if hasattr(self, "waveform_view") and hasattr(self.waveform_view, "_resize_timer"):
-            wtid = getattr(self.waveform_view, "_resize_timer", None)
-            if wtid:
-                try:
-                    self.root.after_cancel(wtid)
-                except Exception:
-                    pass
-                self.waveform_view._resize_timer = None
-
+        pygame.quit()
         cleanup_temp_caches()
+        # Tk destroys each widget's Python commands, but Tcl timers survive the window.
+        # Cancel at interpreter level so each child still owns its commands during destroy().
+        tkapp = self.root.tk
+        for timer in tkapp.splitlist(tkapp.call("after", "info")):
+            tkapp.call("after", "cancel", timer)
         self.root.destroy()
 
     def busy_reason(self) -> str | None:

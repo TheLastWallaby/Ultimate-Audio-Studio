@@ -227,6 +227,7 @@ class _Track:
     file: Path
     title: str
     duration: float
+    levelled: bool
 
 
 def _write_m3u(folder: Path, stage: Path, playlist: str, tracks: Sequence[_Track]) -> list[Path]:
@@ -291,9 +292,28 @@ def _prepare_track(job: _Job, source: Path, dest: Path) -> bool:
     return not level
 
 
-def _stage_export(
+@dataclass(frozen=True, slots=True)
+class _Batch:
+    tracks: tuple[_Track, ...]
+    skipped: tuple[str, ...]
+    unlevelled: tuple[str, ...]
+    stopped: DriveProblem
+
+
+def _stage_track(job: _Job, stage: Path, source: Path, number: str) -> _Track:
+    stem = sanitize_filename(source.stem)
+    suffix = ".wav" if job.playlist is None else ".mp3"
+    dest = stage / unused_path(job.folder / f"{number} - {stem}{suffix}").name
+    levelled = _prepare_track(job, source, dest)
+    if job.stopping():
+        raise InterruptedError
+    duration = job.duration(str(source)) if job.duration else 0.0
+    return _Track(dest, stem, duration, levelled)
+
+
+def _collect_tracks(
     job: _Job, stage: Path, files: Sequence[str], progress: ProgressFn | None, status: StatusFn | None
-) -> ExportReport:
+) -> _Batch:
     total = len(files)
     width = track_number_width(total)
     tracks: list[_Track] = []
@@ -314,19 +334,13 @@ def _stage_export(
             continue
         if status:
             status(f"Preparing song {index} of {total}...")
-        stem = sanitize_filename(source.stem)
-        suffix = ".wav" if job.playlist is None else ".mp3"
-        dest = stage / unused_path(job.folder / f"{index:0{width}d} - {stem}{suffix}").name
         try:
             if source.stat().st_size == 0:
                 skipped.append(f"{source.name} (empty file)")
                 continue
-            levelled = _prepare_track(job, source, dest)
-            if job.stopping():
-                break
-            duration = job.duration(path) if job.duration else 0.0
-            tracks.append(_Track(dest, stem, duration))
-            if not levelled:
+            track = _stage_track(job, stage, source, f"{index:0{width}d}")
+            tracks.append(track)
+            if not track.levelled:
                 unlevelled.append(source.name)
         except (OSError, _NotConvertible, ValueError) as err:
             if job.stopping():
@@ -336,13 +350,23 @@ def _stage_export(
             if stopped:
                 break
             skipped.append(f"{source.stem if job.playlist is None else source.name} ({_skip_reason(err)})")
+    return _Batch(tuple(tracks), tuple(skipped), tuple(unlevelled), stopped)
+
+
+def _stage_export(
+    job: _Job, stage: Path, files: Sequence[str], progress: ProgressFn | None, status: StatusFn | None
+) -> ExportReport:
+    batch = _collect_tracks(job, stage, files, progress, status)
+    total = len(files)
+    tracks = batch.tracks
+    stopped = batch.stopped
     if not tracks or job.stopping() or stopped == "removed" or (job.replace and len(tracks) != total):
         issues_kept = (
             ("The earlier export was kept. Check the songs listed here and try again.",)
             if job.replace and tracks
             else ()
         )
-        return ExportReport(total, 0, tuple(skipped), stopped=stopped, issues=issues_kept)
+        return ExportReport(total, 0, batch.skipped, stopped=stopped, issues=issues_kept)
     output = [track.file for track in tracks]
     playlist_file = ""
     if job.playlist is not None:
@@ -353,7 +377,7 @@ def _stage_export(
             return ExportReport(
                 total,
                 0,
-                tuple(skipped),
+                batch.skipped,
                 stopped=_drive_problem(job.folder, err),
                 issues=("The playlist files could not be saved. Check the drive and try again.",),
             )
@@ -363,7 +387,7 @@ def _stage_export(
     if status:
         status("Checking and saving the exported files...")
     issues = publish_export(job.folder, output, job.replace, job.stopping, files)
-    return ExportReport(total, len(tracks), tuple(skipped), tuple(unlevelled), stopped, tuple(issues), playlist_file)
+    return ExportReport(total, len(tracks), batch.skipped, batch.unlevelled, stopped, tuple(issues), playlist_file)
 
 
 def _run_export(
