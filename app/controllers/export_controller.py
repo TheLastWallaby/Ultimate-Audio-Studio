@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import tempfile
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -12,8 +13,9 @@ from pathlib import Path
 
 from app.config import log_error, sanitize_filename
 from app.core.task_manager import task_mgr
-from app.platform_utils import get_desktop_dir, safely_eject_usb_drive
-from app.services.exporter import ExportReport, cd_export_worker, find_previous_export, usb_export_worker
+from app.platform_utils import safely_eject_usb_drive
+from app.services.cd_burner import burn_cd
+from app.services.exporter import ExportReport, find_previous_export, usb_export_worker
 
 logger = logging.getLogger(__name__)
 
@@ -37,10 +39,8 @@ class UsbTarget:
 
 @dataclass(slots=True, frozen=True)
 class CdTarget:
-    """CD folder and capacity checks made before asking the export questions."""
+    """Temporary space and playlist length checked before recording."""
 
-    folder: Path
-    previous: tuple[str, ...]
     duration: float
     needed: int
     has_space: bool
@@ -56,21 +56,30 @@ class ExportController:
     def __init__(self, app: object) -> None:
         self.app = app
         self._cancel_event = threading.Event()
+        self._burn_lock = threading.Lock()
+        self._writing = False
 
-    def cancel(self) -> None:
-        """Stop the running export after cleaning up the song it was working on."""
-        self._cancel_event.set()
+    @property
+    def writing_cd(self) -> bool:
+        """Whether interrupting the drive could ruin the disc."""
+        with self._burn_lock:
+            return self._writing
+
+    def cancel(self) -> bool:
+        """Stop preparation unless the recorder has already committed to writing."""
+        with self._burn_lock:
+            if self._writing:
+                return False
+            self._cancel_event.set()
+            return True
 
     def _new_job(self) -> threading.Event:
         self._cancel_event = threading.Event()
         return self._cancel_event
 
-    def get_cd_burn_folder(self) -> str:
-        """Locate or create standard CD burn folder on user's true Windows Desktop."""
-        desktop = get_desktop_dir()
-        cd_folder = os.path.join(desktop, "My_CD_Burn_Folder")
-        os.makedirs(cd_folder, exist_ok=True)
-        return cd_folder
+    def get_cd_burn_folder(self) -> Path:
+        """Return the volume used by the worker's private temporary directory."""
+        return Path(tempfile.gettempdir())
 
     @staticmethod
     def usb_playlist_folder(drive_root: str, playlist_name: str) -> str:
@@ -101,13 +110,12 @@ class ExportController:
         return UsbTarget(True, tuple(previous), previous_bytes, free)
 
     def inspect_cd_target(self, files: Sequence[str], duration_fn: DurationFn) -> CdTarget:
-        """Read the burn folder and compute the duration and capacity once on a worker."""
+        """Estimate temporary space on a worker."""
         folder = self.get_cd_burn_folder()
-        previous = tuple(self.previous_export_files(folder))
         duration = self.get_playlist_duration(files, duration_fn)
         needed = int(duration * _CD_BYTES_PER_SEC) + _SPARE_BYTES
-        has_space, free = self.check_usb_space(folder, needed)
-        return CdTarget(Path(folder), previous, duration, needed, has_space, free)
+        has_space, free = self.check_usb_space(str(folder), needed)
+        return CdTarget(duration, needed, has_space, free)
 
     @staticmethod
     def is_ntfs(fs_type: str | None) -> bool:
@@ -194,32 +202,37 @@ class ExportController:
 
     def start_cd_export(
         self,
-        cd_folder: str,
         playlist_files: Sequence[str],
         normalize: bool,
         on_progress: Callable[[float], None],
         on_status: Callable[[str], None],
+        on_writing: Callable[[], None],
         on_success: Callable[[ExportReport], None],
-        on_error: Callable[[str], None],
+        on_error: Callable[[Exception], None],
         is_shutting_down_fn: Callable[[], bool],
-        on_cancelled: Callable[[int, int], None] | None = None,
-        clear_existing: bool = False,
-    ) -> None:
-        """Launch background CD WAV export worker; ``clear_existing`` removes an earlier export's tracks first."""
-        task_mgr.submit_task(
-            cd_export_worker,
-            cd_folder,
-            list(playlist_files),
-            normalize,
-            on_progress,
-            on_status,
-            on_success,
-            on_error,
-            is_shutting_down_fn,
-            cancel_event=self._new_job(),
-            on_cancelled=on_cancelled,
-            clear_existing=clear_existing,
-        )
+    ) -> bool:
+        """Serialize Stop and Close with the transition to irreversible writing."""
+        token = self._new_job()
+        files = tuple(playlist_files)
+
+        def begin() -> bool:
+            with self._burn_lock:
+                if token.is_set() or is_shutting_down_fn():
+                    return False
+                self._writing = True
+            on_writing()
+            return True
+
+        def worker() -> ExportReport:
+            try:
+                if is_shutting_down_fn():
+                    raise InterruptedError
+                return burn_cd(files, normalize, token, begin, on_progress, on_status)
+            finally:
+                with self._burn_lock:
+                    self._writing = False
+
+        return task_mgr.submit_task(worker, on_success=on_success, on_error=on_error) is not None
 
     def eject_usb_drive(self, drive_root: str) -> tuple[bool, str]:
         """Safely flush buffers and eject USB drive."""

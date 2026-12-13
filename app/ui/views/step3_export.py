@@ -197,8 +197,8 @@ def build_step3_view(parent: tk.Misc, app: UltimateAudioStudio) -> None:
     f_exp_top = tk.Frame(f_exp_card, bg=BG_SUB_CARD)
     f_exp_top.pack(fill=tk.X)
     tk.Label(f_exp_top, text="Export To:", font=FONT_SECTION_HDR, fg=TEXT_DARK, bg=BG_SUB_CARD).pack(side=tk.LEFT)
-    app.export_var = tk.StringVar(value="USB")
-    for text, value in (("💾 USB", "USB"), ("💿 CD", "CD")):
+    app.export_var = tk.StringVar(value="CD")
+    for text, value in (("💿 CD", "CD"), ("💾 USB", "USB")):
         tk.Radiobutton(
             f_exp_top,
             text=text,
@@ -210,7 +210,6 @@ def build_step3_view(parent: tk.Misc, app: UltimateAudioStudio) -> None:
         ).pack(side=tk.LEFT, padx=4)
 
     f_usb = app.f_usb = tk.Frame(f_exp_card, bg=BG_SUB_CARD)
-    f_usb.pack(fill=tk.X, pady=2)
     app.cmb_usb = ttk.Combobox(f_usb, textvariable=app.usb_choice, font=FONT_BODY, state="readonly")
     app.cmb_usb.pack(side=tk.LEFT, fill=tk.X, expand=True)
     btn_usb_ref = create_button(
@@ -233,6 +232,8 @@ def build_step3_view(parent: tk.Misc, app: UltimateAudioStudio) -> None:
     app.btn_usb_eject.pack(side=tk.LEFT, padx=(3, 0))
     ToolTip(app.btn_usb_eject, "Safely eject the selected USB drive so it can be unplugged")
 
+    app.cd_hint = tk.Label(f_exp_card, text="Insert a blank CD-R.", font=FONT_BODY_BOLD, fg=TEXT_DARK, bg=BG_SUB_CARD)
+    app.cd_hint.pack(fill=tk.X, pady=2)
     app.chk_even_volume = tk.Checkbutton(
         f_exp_card, text="Make all songs equally loud", variable=app.even_volume, font=FONT_BODY, bg=BG_SUB_CARD
     )
@@ -242,7 +243,7 @@ def build_step3_view(parent: tk.Misc, app: UltimateAudioStudio) -> None:
 
     app.btn_export = create_button(
         parent,
-        "⚡ Export Playlist Now",
+        app.export_label(),
         app.export_playlist,
         bg=COLOR_EXPORT,
         fg="#ffffff",
@@ -251,7 +252,7 @@ def build_step3_view(parent: tk.Misc, app: UltimateAudioStudio) -> None:
         pady=6,
     )
     app.btn_export.pack(fill=tk.X, pady=(2, 1))
-    ToolTip(app.btn_export, "Copy this entire playlist to your USB flash drive or CD burn folder")
+    ToolTip(app.btn_export, "Copy to USB or insert a blank CD-R to burn an audio CD")
 
     # Shown (under the Export button) only while an export is running.
     app.btn_cancel_export = create_button(
@@ -264,7 +265,7 @@ def build_step3_view(parent: tk.Misc, app: UltimateAudioStudio) -> None:
         font=FONT_BTN_SUB,
         pady=3,
     )
-    ToolTip(app.btn_cancel_export, "Stop copying; the songs already copied stay on the drive")
+    ToolTip(app.btn_cancel_export, "Stop preparing the CD or copying songs to USB")
 
     btn_help = create_button(
         parent, "❓ Help Guide", app.show_help, bg=COLOR_BTN_NEUTRAL, fg=TEXT_MUTED, font=FONT_BTN_SUB, pady=2

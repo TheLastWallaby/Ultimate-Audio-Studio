@@ -170,7 +170,8 @@ def test_export_with_missing_songs_can_be_cancelled_before_anything_happens(
 # --- 2. "Ready to burn" and "export finished" only when that is true ---------------------------------
 
 
-def test_cd_export_that_made_no_track_does_not_offer_to_burn(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+def test_cd_without_tracks_is_not_ready(studio: UltimateAudioStudio) -> None:
+    """An empty report must never produce the success dialog."""
     report = ExportReport(total=2, exported=0, skipped=("a (file not found)", "b (file not found)"))
 
     with (
@@ -178,25 +179,26 @@ def test_cd_export_that_made_no_track_does_not_offer_to_burn(studio: UltimateAud
         patch("app.ui.dialogs.show_info") as info,
         patch("app.ui.dialogs.ask_yes_no") as ask,
     ):
-        studio._cd_export_success(str(tmp_path), report)
+        studio._cd_export_success(report)
 
-    assert _titles(warning) == ["CD Tracks Not Prepared"]
+    assert _titles(warning) == ["CD Incomplete"]
     info.assert_not_called()
     ask.assert_not_called()
     assert "ready" not in studio.status.cget("text").lower()
 
 
-def test_cd_cleanup_problem_does_not_offer_to_burn(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+def test_cd_cleanup_problem_is_reported(studio: UltimateAudioStudio) -> None:
     """An old track could make the disc play more than the new playlist."""
     report = ExportReport(1, 1, issues=("Old.wav could not be removed.",))
     with patch("app.ui.dialogs.show_warning") as warning, patch("app.ui.dialogs.ask_yes_no") as ask:
-        studio._cd_export_success(str(tmp_path), report)
+        studio._cd_export_success(report)
     assert "Old.wav" in warning.call_args.args[2]
     assert "ready" not in studio.status.cget("text").lower()
     ask.assert_not_called()
 
 
-def test_cd_export_stopped_by_a_full_disk_does_not_offer_to_burn(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+def test_cd_full_disk_is_not_success(studio: UltimateAudioStudio) -> None:
+    """The user must know when temporary storage ran out."""
     report = ExportReport(total=5, exported=2, stopped="full")
 
     with (
@@ -204,10 +206,10 @@ def test_cd_export_stopped_by_a_full_disk_does_not_offer_to_burn(studio: Ultimat
         patch("app.ui.dialogs.show_info") as info,
         patch("app.ui.dialogs.ask_yes_no") as ask,
     ):
-        studio._cd_export_success(str(tmp_path), report)
+        studio._cd_export_success(report)
 
-    assert _titles(warning) == ["Export Stopped"]
-    assert "2 track(s) prepared so far" in warning.call_args.args[2]
+    assert _titles(warning) == ["CD Incomplete"]
+    assert "2 of 5" in warning.call_args.args[2]
     info.assert_not_called()
     ask.assert_not_called()
 
@@ -423,14 +425,17 @@ def test_playlist_length_line_says_which_songs_are_not_counted() -> None:
 
 
 def test_playlist_length_is_shown_and_measured_against_a_cd(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+    """The default CD warning disappears when switching to USB."""
     paths = _songs(studio, tmp_path / "lib", "a.mp3", "b.mp3", seconds=2700.0)
     _set_playlist(studio, paths)
-    assert studio.lbl_pl_total.cget("text") == "2 songs · 1 h 30 min"
-
-    studio.export_var.set("CD")
-    studio.on_export_target_changed()
-
     assert studio.lbl_pl_total.cget("text").startswith("⚠️ 2 songs · 1 h 30 min: more than the 80 min")
+
+    studio.export_var.set("USB")
+    studio.on_export_target_changed()
+    assert studio.lbl_pl_total.cget("text") == "2 songs · 1 h 30 min"
+    assert studio.cd_hint.winfo_manager() == ""
+    assert studio.f_usb.winfo_manager() == "pack"
+    assert "Export Playlist" in studio.btn_export.cget("text")
 
 
 # --- 13. What the player holds stays what it shows -----------------------------------------------------

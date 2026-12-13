@@ -832,19 +832,6 @@ def get_desktop_dir() -> str:
     return desktop_std
 
 
-def find_windows_media_player() -> str | None:
-    """Return the path of Windows Media Player Legacy (used to burn audio CDs), or None if not installed."""
-    if os.name != "nt":
-        return None
-    for env_var in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
-        base = os.environ.get(env_var)
-        if base:
-            candidate = os.path.join(base, "Windows Media Player", "wmplayer.exe")
-            if os.path.isfile(candidate):
-                return candidate
-    return None
-
-
 _WM_DROPFILES = 0x0233
 _WM_DEVICECHANGE = 0x0219
 _GWLP_WNDPROC = -4

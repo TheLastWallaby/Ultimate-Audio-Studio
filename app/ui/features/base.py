@@ -229,6 +229,7 @@ class AppBase:
         listbox_pl: tk.Listbox
         lbl_pl_total: tk.Label
         f_usb: tk.Frame
+        cd_hint: tk.Label
         chk_even_volume: tk.Checkbutton
         cmb_usb: ttk.Combobox
         btn_usb_eject: tk.Button

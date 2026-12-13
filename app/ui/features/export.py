@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import tkinter as tk
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,7 +13,8 @@ from app.config import sanitize_filename
 from app.controllers.export_controller import CdTarget, DurationFn, UsbTarget
 from app.core.task_manager import task_mgr
 from app.models import DriveInfo
-from app.platform_utils import find_windows_media_player, list_removable_drives
+from app.platform_utils import list_removable_drives
+from app.services.cd_burner import TOO_LONG, BurnError
 from app.services.exporter import ExportReport
 from app.ui import dialogs
 from app.ui.error_dialog import show_friendly_error
@@ -141,12 +141,20 @@ class ExportMixin(AppBase):
             else:
                 self.set_status("No USB flash drives found. Plug in a USB drive and click 🔄.")
 
+    def export_label(self) -> str:
+        """Name the action for the selected destination."""
+        return "💿 Burn Audio CD" if self.export_var.get() == "CD" else EXPORT_BUTTON_TEXT
+
     def on_export_target_changed(self) -> None:
         """USB or CD was chosen: the drive list and Eject are shown only for USB, where they apply."""
         if self.export_var.get() == "USB":
+            self.cd_hint.pack_forget()
             self.f_usb.pack(fill=tk.X, pady=2, before=self.chk_even_volume)
         else:
             self.f_usb.pack_forget()
+            self.cd_hint.pack(fill=tk.X, pady=2, before=self.chk_even_volume)
+        if str(self.btn_export.cget("state")) == tk.NORMAL:
+            self.btn_export.config(text=self.export_label())
         self._show_playlist_length()  # for a CD it is measured against the 80 minutes one holds
 
     def eject_selected_usb(self) -> None:
@@ -217,6 +225,7 @@ class ExportMixin(AppBase):
         if not self.playlist_files:
             dialogs.show_warning(self.root, "Empty Playlist", "Add some songs to this playlist before exporting.")
             return
+        target = self.export_var.get()
         files = list(self.playlist_files)
         # Fixed now: the check below takes a moment, and another playlist may be chosen meanwhile.
         playlist = self.active_playlist_name
@@ -230,21 +239,24 @@ class ExportMixin(AppBase):
                     return
                 if path and path not in durations and Path(path).exists():
                     durations[path] = self._cached_duration(path)
-            self._safe_after(0, self._export_songs_checked, files, durations, playlist)
+            self._safe_after(0, self._export_songs_checked, files, durations, playlist, target)
 
         if task_mgr.submit_task(_worker, on_error=self._preflight_failed) is None:  # the app is closing
-            self.btn_export.config(text=EXPORT_BUTTON_TEXT, state=tk.NORMAL)
+            self.btn_export.config(text=self.export_label(), state=tk.NORMAL)
             self.set_busy(False)
 
-    def _export_songs_checked(self, files: list[str], durations: dict[str, float], playlist: str) -> None:
+    def _export_songs_checked(self, files: list[str], durations: dict[str, float], playlist: str, target: str) -> None:
         """Say which songs cannot be found before anything is asked about, or done to, the drive.
 
         An export of songs that are all missing would otherwise remove the previous export from the
         drive and put nothing in its place. Only the songs that were found are exported, as
         ``playlist``: the one that was showing when Export was clicked.
         """
-        self.btn_export.config(text=EXPORT_BUTTON_TEXT, state=tk.NORMAL)
+        self.btn_export.config(text=self.export_label(), state=tk.NORMAL)
         self.set_busy(False)
+        if self.export_var.get() != target:
+            self.set_status("The destination changed. Click the export button again when you’re ready.")
+            return
         plug_in = "If your music is on a USB drive or memory card, plug it in and export the playlist again."
         present = [path for path in files if path in durations]
         if not present:
@@ -335,7 +347,7 @@ class ExportMixin(AppBase):
             )
 
         if task_mgr.submit_task(_worker, on_error=self._preflight_failed) is None:  # the app is closing
-            self.btn_export.config(text=EXPORT_BUTTON_TEXT, state=tk.NORMAL)
+            self.btn_export.config(text=self.export_label(), state=tk.NORMAL)
             self.set_busy(False)
 
     def _usb_target_checked(
@@ -350,7 +362,7 @@ class ExportMixin(AppBase):
         duration: DurationFn,
     ) -> None:
         """Ask every remaining question about the drive (nothing on it is touched yet), then start."""
-        self.btn_export.config(text=EXPORT_BUTTON_TEXT, state=tk.NORMAL)
+        self.btn_export.config(text=self.export_label(), state=tk.NORMAL)
         self.set_busy(False)
         if not target.connected:
             dialogs.show_warning(
@@ -408,14 +420,15 @@ class ExportMixin(AppBase):
             on_error=lambda err: self._safe_after(0, self._export_error, err),
             is_shutting_down_fn=lambda: self._is_shutting_down,
             duration_fn=duration,
-            on_cancelled=lambda done, tot: self._safe_after(0, self._export_cancelled, done, tot, "USB"),
+            on_cancelled=lambda done, tot: self._safe_after(0, self._usb_export_cancelled, done, tot),
             clear_existing=clear_existing,
         )
 
     def _export_to_cd(self, files: list[str], normalize: bool, duration: DurationFn | None = None) -> None:
         """Check the destination on a worker before offering any changes."""
-        self.btn_export.config(text="Checking CD folder...", state=tk.DISABLED)
-        self.set_busy(True, "Checking space for the CD tracks...")
+        destination = self.export_var.get()
+        self.btn_export.config(text="Checking CD...", state=tk.DISABLED)
+        self.set_busy(True, "Checking space for your songs...")
 
         def _worker() -> None:
             if self._is_shutting_down:
@@ -425,41 +438,25 @@ class ExportMixin(AppBase):
             except OSError as err:
                 self._safe_after(0, self._cd_check_failed, err)
                 return
-            self._safe_after(0, self._cd_target_checked, files, normalize, target)
+            self._safe_after(0, self._cd_target_checked, files, normalize, target, destination)
 
         if task_mgr.submit_task(_worker, on_error=self._preflight_failed) is None:
             self._end_export("Nothing was exported.")
 
     def _cd_check_failed(self, err: OSError) -> None:
-        self._end_export("The CD folder could not be checked.")
-        logger.error("CD folder check failed: %s", err)
+        self._end_export("Could not check space on this computer.")
+        logger.error("Temporary storage check failed: %s", err)
         show_friendly_error(self.root, err, "export")
 
-    def _cd_target_checked(self, files: list[str], normalize: bool, target: CdTarget) -> None:
-        self.btn_export.config(text=EXPORT_BUTTON_TEXT, state=tk.NORMAL)
+    def _cd_target_checked(self, files: list[str], normalize: bool, target: CdTarget, destination: str) -> None:
+        self.btn_export.config(text=self.export_label(), state=tk.NORMAL)
         self.set_busy(False)
-        cd_folder = str(target.folder)
-        previous = target.previous
-        clear_existing = False
-        if previous:
-            answer = dialogs.ask_choice(
-                self.root,
-                "Previous CD Files Found",
-                f"The CD folder ('My_CD_Burn_Folder' on your Desktop) still has {len(previous)} "
-                "track(s) from an earlier export.",
-                [
-                    dialogs.DialogButton("Remove them and start fresh", "clear", "primary"),
-                    dialogs.DialogButton("Keep them and add these", "keep"),
-                    dialogs.DialogButton("Cancel", "cancel"),
-                ],
-                cancel_value="cancel",
-            )
-            if answer == "cancel":
-                return
-            # Nothing is removed here: the export job does it, once every question has been answered.
-            clear_existing = answer == "clear"
-
-        # CD tracks are uncompressed, about 10 MB a minute: a full CD needs some 800 MB on this computer.
+        if self.export_var.get() != destination:
+            self.set_status("The destination changed. No CD was burned.")
+            return
+        if len(files) > 99 or target.duration > 80 * 60:
+            dialogs.show_warning(self.root, "Playlist Too Long", TOO_LONG + " A CD holds up to 99 songs or 80 minutes.")
+            return
         needed, free_bytes = target.needed, target.free_bytes
         if not target.has_space:
             dialogs.show_warning(
@@ -472,32 +469,40 @@ class ExportMixin(AppBase):
             )
             return
 
-        # 80-minute CD capacity validation
-        total_sec = target.duration
-        if total_sec > 80 * 60 and not dialogs.ask_yes_no(
-            self.root,
-            "Playlist Is Longer Than One CD",
-            "An audio CD holds 80 minutes of music.\n\n"
-            f"This playlist is {int(total_sec // 60)} minutes long, so some songs will not fit on one blank CD.",
-            yes="Prepare all songs anyway",
-            no="Cancel",
-            icon=dialogs.ICON_WARNING,
-        ):
-            return
-
-        self._begin_export("Preparing CD...", f"Preparing {len(files)} CD audio tracks...")
-        self.export_ctrl.start_cd_export(
-            cd_folder,
+        self._begin_export("Preparing CD...", "Looking for a blank CD...")
+        self.btn_cancel_export.config(text="Stop Preparing CD")
+        self.cd_hint.config(text="Checking your CD...")
+        if not self.export_ctrl.start_cd_export(
             files,
             normalize,
             on_progress=lambda pct: self._safe_after(0, self._update_export_progress, pct),
-            on_status=lambda text: self._safe_after(0, self.set_status, text),
-            on_success=lambda report: self._safe_after(0, self._cd_export_success, cd_folder, report),
-            on_error=lambda err: self._safe_after(0, self._export_error, err),
+            on_status=lambda text: self._safe_after(0, self._cd_status, text),
+            on_writing=lambda: self._safe_after(0, self._cd_writing),
+            on_success=lambda report: self._safe_after(0, self._cd_export_success, report),
+            on_error=lambda err: self._safe_after(0, self._cd_failed, err),
             is_shutting_down_fn=lambda: self._is_shutting_down,
-            on_cancelled=lambda done, tot: self._safe_after(0, self._export_cancelled, done, tot, "CD"),
-            clear_existing=clear_existing,
-        )
+        ):
+            self._end_export("No CD was burned.")
+
+    def _cd_status(self, text: str) -> None:
+        self.cd_hint.config(text=text)
+        reminder = "Please leave the CD in the drive." if self.export_ctrl.writing_cd else "You can still stop."
+        self.set_status(f"{text}. {reminder}")
+
+    def _cd_writing(self) -> None:
+        self.btn_cancel_export.pack_forget()
+        self.btn_export.config(text="Burning Audio CD...")
+        self.set_status("Please leave the disc in the drive until the CD is finished.")
+
+    def _cd_failed(self, err: Exception) -> None:
+        if isinstance(err, InterruptedError):
+            self._end_export("Stopped. No CD was burned.")
+            return
+        self._end_export("The CD could not be finished.")
+        if isinstance(err, BurnError):
+            dialogs.show_warning(self.root, "Couldn’t Make the CD", str(err))
+        else:
+            show_friendly_error(self.root, err, "export")
 
     def _begin_export(self, button_text: str, status: str) -> None:
         self._exporting = True
@@ -511,26 +516,24 @@ class ExportMixin(AppBase):
     def _end_export(self, status: str) -> None:
         self._exporting = False
         self._export_drive_root = None
-        self.btn_export.config(text=EXPORT_BUTTON_TEXT, state=tk.NORMAL)
+        self.btn_export.config(text=self.export_label(), state=tk.NORMAL)
         self.prog_export.pack_forget()
         self.btn_cancel_export.pack_forget()
+        self.cd_hint.config(text="Insert a blank CD-R.")
         self.set_busy(False, status)
 
     def cancel_export(self) -> None:
-        if not self._exporting:
+        """Stop a USB export or CD preparation before recording starts."""
+        if not self._exporting or not self.export_ctrl.cancel():
             return
-        self.export_ctrl.cancel()
         self.btn_cancel_export.config(text="Stopping...", state=tk.DISABLED)
         self.set_status("Stopping the export...", icon="⏳")
 
-    def _export_cancelled(self, done: int, total: int, target: str) -> None:
-        if target == "USB":
-            self._end_export(
-                f"Export stopped. {done} of {total} songs were copied to the USB drive. "
-                "Eject the drive before unplugging it."
-            )
-        else:
-            self._end_export(f"Export stopped. {done} of {total} CD tracks were prepared.")
+    def _usb_export_cancelled(self, done: int, total: int) -> None:
+        self._end_export(
+            f"Export stopped. {done} of {total} songs were copied to the USB drive. "
+            "Eject the drive before unplugging it."
+        )
 
     def _update_export_progress(self, pct: float) -> None:
         if hasattr(self, "prog_export"):
@@ -576,80 +579,18 @@ class ExportMixin(AppBase):
         if dialogs.ask_yes_no(self.root, title, question, yes="Eject the drive now", no="Not now", icon="✅"):
             self._eject_drive(drive_label, drive_root)
 
-    def _cd_export_success(self, cd_folder: str, report: ExportReport) -> None:
-        """Report the prepared CD tracks and hand over to Windows Media Player for burning.
-
-        An export that made no track, or that stopped early, says so instead: "ready to burn" and
-        the burning steps would send the user off to burn a CD that is empty or incomplete.
-        """
-        problems = export_problems(report, drive="This computer's disk")
-        if report.exported == 0:
-            self._end_export("No CD tracks could be prepared.")
-            dialogs.show_warning(
-                self.root,
-                "CD Tracks Not Prepared",
-                f"None of the {report.total} song(s) could be prepared for a CD.\n\n{problems}",
-            )
+    def _cd_export_success(self, report: ExportReport) -> None:
+        """Report success only after Windows closes the entire disc."""
+        problems = export_problems(report, drive="This computer’s disk")
+        if report.stopped or report.issues or report.skipped or not report.total or report.exported != report.total:
+            self._end_export("The CD could not be finished.")
+            dialogs.show_warning(self.root, "CD Incomplete", problems or "Check that every song plays and try again.")
             return
-        if report.stopped:
-            self._end_export(f"CD export stopped after {report.exported} of {report.total} tracks.")
-            dialogs.show_warning(
-                self.root,
-                "Export Stopped",
-                f"{problems}\n\nThe {report.exported} track(s) prepared so far are in 'My_CD_Burn_Folder' "
-                "on your Desktop.",
-            )
-            return
-        if report.issues or report.skipped:
-            self._end_export("Check the CD folder before burning the disc.")
-            dialogs.show_warning(
-                self.root,
-                "Check the CD Tracks",
-                f"Prepared {report.exported} of {report.total} tracks. Check 'My_CD_Burn_Folder' on your Desktop "
-                f"before burning the disc.\n\n{problems}",
-            )
-            return
-        self._end_export("CD files are ready on your Desktop in 'My_CD_Burn_Folder'.")
-        warn_text = f"\n\nNote: {problems}" if problems else ""
-
-        # File Explorer's 'Send to / Burn to disc' makes a DATA disc that most CD players and car
-        # stereos cannot play. An audio CD must be burned with Windows Media Player's Burn list.
-        wmp = find_windows_media_player()
-        steps = (
-            "To make a CD that plays in any CD player or car stereo:\n"
-            "1. Insert a blank CD-R.\n"
-            "2. In Windows Media Player, click the 'Burn' tab (top right).\n"
-            "3. Click the Burn options button and choose 'Audio CD'.\n"
-            "4. Drag only the songs you want from the CD folder into the Burn list.\n"
-            "5. Click 'Start burn'.\n\n"
-            "Please do not use File Explorer's 'Send to' for this: it makes a data disc that most CD players cannot play."
-        )
-        msg = f"Prepared {report.exported} of {report.total} CD track(s) in 'My_CD_Burn_Folder' on your Desktop.{warn_text}\n\n{steps}"
-        if wmp:
-            if dialogs.ask_yes_no(
-                self.root,
-                "Ready to Burn",
-                msg,
-                yes="Open Media Player and the CD folder",
-                no="Not now",
-                icon="💿",
-            ):
-                try:
-                    os.startfile(cd_folder)
-                    os.startfile(wmp)
-                except OSError as e:
-                    logger.error("Could not open the CD burn tools: %s", e)
-        else:
-            dialogs.show_info(
-                self.root,
-                "Ready to Burn",
-                msg + "\n\nWindows Media Player is not installed on this PC. You can add it in "
-                "Settings > Apps > Optional features > 'Windows Media Player Legacy'.",
-                button="Open the CD folder",
-                icon="💿",
-            )
-            with contextlib.suppress(OSError):  # the folder path is in the message above
-                os.startfile(cd_folder)
+        self._end_export("Your CD is ready. You can take it out now.")
+        message = "You can take the CD out and play it now."
+        if problems:
+            message += f"\n\n{problems}"
+        dialogs.show_info(self.root, "Your CD is ready", message, button="Done", icon="💿")
 
     def _export_error(self, err: str) -> None:
         self._end_export("Export failed.")

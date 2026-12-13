@@ -11,6 +11,7 @@ requires-python = ">=3.10"
 license = { text = "GPL-3.0" }
 dependencies = [
     "pygame>=2.6",
+    "pywin32>=312; sys_platform == 'win32'",
     "yt-dlp[default,deno]>=2026.8.19",
     "tinytag>=2.1",
     "certifi",

@@ -1,0 +1,161 @@
+"""Record audio CDs with Windows IMAPI2 on a single COM worker thread."""
+
+from __future__ import annotations
+
+import logging
+import tempfile
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Protocol
+
+import pythoncom
+from win32com.client.dynamic import Dispatch
+from win32com.shell import shell
+from win32com.storagecon import STGM_READ, STGM_SHARE_DENY_WRITE
+
+from app.core.process_utils import CancelToken
+from app.services.exporter import ExportReport, ProgressFn, StatusFn, encode_cd_track, measure_loudnorm
+
+logger = logging.getLogger(__name__)
+SECTOR_BYTES = 2352
+TOO_LONG = "These songs won’t fit on one CD. Remove a song or two and try again."
+BLANK_DISC = "Insert a blank CD-R in your CD burner, wait a few seconds, then click Burn Audio CD again."
+
+
+class BurnError(Exception):
+    """A problem with instructions that can be shown directly to the user."""
+
+
+class _Writer(Protocol):
+    FreeSectorsOnMedia: int
+
+    def PrepareMedia(self) -> None: ...
+    def AddAudioTrack(self, stream: object) -> None: ...
+    def ReleaseMedia(self) -> None: ...
+
+
+def open_stream(path: Path) -> object:
+    """Open a read-only COM IStream without loading a whole CD into memory."""
+    return shell.SHCreateStreamOnFileEx(str(path), STGM_READ | STGM_SHARE_DENY_WRITE, 0, False)
+
+
+def _blank_writer() -> _Writer:
+    master = Dispatch("IMAPI2.MsftDiscMaster2")
+    found: _Writer | None = None
+    supported = False
+    for index in range(master.Count):
+        try:
+            recorder = Dispatch("IMAPI2.MsftDiscRecorder2")
+            recorder.InitializeDiscRecorder(master.Item(index))
+            writer = Dispatch("IMAPI2.MsftDiscFormat2TrackAtOnce")
+            if not writer.IsRecorderSupported(recorder):
+                continue
+            supported = True
+            writer.ClientName = "Ultimate Audio Studio"
+            writer.Recorder = recorder
+            if not writer.IsCurrentMediaSupported(recorder) or not writer.MediaPhysicallyBlank:
+                continue
+        except pythoncom.com_error:
+            logger.exception("Could not inspect CD drive %s", index)
+            continue
+        if found is not None:
+            raise BurnError("Leave a blank CD in just one drive, then click Burn Audio CD again.")
+        found = writer
+    if found is None:
+        if supported:
+            raise BurnError(BLANK_DISC)
+        raise BurnError("No CD burner was found. Connect a drive that can write CDs and try again.")
+    return found
+
+
+def _pad_track(path: Path) -> int:
+    size = path.stat().st_size
+    if not size or size % 4:
+        raise BurnError("A song could not be read completely. Check your songs and try again.")
+    # IMAPI counts at least four seconds per track and inserts two seconds between tracks.
+    sectors = max(300, (size + SECTOR_BYTES - 1) // SECTOR_BYTES)
+    with path.open("ab") as output:
+        output.write(bytes(sectors * SECTOR_BYTES - size))
+    return sectors
+
+
+def _record(
+    writer: _Writer, tracks: list[Path], sectors: int, begin: Callable[[], bool], progress: ProgressFn, status: StatusFn
+) -> None:
+    streams: list[object] = []
+    try:
+        for track in tracks:
+            streams.append(open_stream(track))
+        if not begin():
+            raise InterruptedError
+        # PrepareMedia locks the drive and rejects a swapped, nonblank disc.
+        writer.PrepareMedia()
+        try:
+            if sectors > writer.FreeSectorsOnMedia:
+                raise BurnError(TOO_LONG)
+            for index in range(len(streams)):
+                status(f"Burning song {index + 1} of {len(streams)}")
+                writer.AddAudioTrack(streams[index])
+                progress(50 + 48 * (index + 1) / len(streams))
+            status("Finishing the CD")
+        finally:
+            # Track-at-once finalizes by default. A failed close must never report success.
+            writer.ReleaseMedia()
+    finally:
+        streams.clear()
+
+
+def burn_cd(
+    files: Sequence[str],
+    normalize: bool,
+    token: CancelToken,
+    begin: Callable[[], bool],
+    progress: ProgressFn,
+    status: StatusFn,
+) -> ExportReport:
+    """Stage every track privately before committing to the first write."""
+    if not files or len(files) > 99:
+        raise BurnError("Choose between 1 and 99 songs for one audio CD.")
+    writer: _Writer | None = None
+    pythoncom.CoInitialize()
+    try:
+        if token.is_set():
+            raise InterruptedError
+        writer = _blank_writer()
+        tracks: list[Path] = []
+        originals: list[str] = []
+        sectors = 150 * (len(files) - 1)
+        with tempfile.TemporaryDirectory(prefix="uas_cd_", ignore_cleanup_errors=True) as folder:
+            for index, name in enumerate(files, 1):
+                if token.is_set():
+                    raise InterruptedError
+                status(f"Preparing song {index} of {len(files)}")
+                path = Path(folder) / f"{index}.pcm"
+                stats = measure_loudnorm(name, cancel_event=token) if normalize else None
+                if token.is_set():
+                    raise InterruptedError
+                result = encode_cd_track(Path(name), path, normalize, stats, token)
+                if token.is_set():
+                    raise InterruptedError
+                if result is None:
+                    raise BurnError(
+                        f"Couldn’t prepare {Path(name).name}. Check that it plays or remove it and try again."
+                    )
+                if not result:
+                    originals.append(Path(name).name)
+                sectors += _pad_track(path)
+                if sectors > 80 * 60 * 75:
+                    raise BurnError(TOO_LONG)
+                tracks.append(path)
+                progress(50 * index / len(files))
+            _record(writer, tracks, sectors, begin, progress, status)
+        progress(100)
+        return ExportReport(len(files), len(tracks), not_leveled=tuple(originals))
+    except pythoncom.com_error as err:
+        logger.exception("Windows CD recording failed")
+        raise BurnError(
+            "Windows couldn’t finish the CD. It may be incomplete. Close other programs using the drive and try a new blank CD-R."
+        ) from err
+    finally:
+        writer = None
+        pythoncom.CoUninitialize()

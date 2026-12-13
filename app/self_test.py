@@ -46,6 +46,21 @@ def _check_yt_dlp() -> None:
         pass
 
 
+def _check_cd_support() -> None:
+    from win32com.client.dynamic import Dispatch
+
+    from app.services.cd_burner import open_stream
+
+    writer = Dispatch("IMAPI2.MsftDiscFormat2TrackAtOnce")
+    writer.ClientName = "Ultimate Audio Studio"
+
+    with tempfile.TemporaryDirectory() as folder:
+        sample = Path(folder) / "test.pcm"
+        sample.write_bytes(bytes(2352))
+        if open_stream(sample) is None:
+            raise RuntimeError("Could not open an audio CD track")
+
+
 def _check_ssl_certs() -> None:
     import certifi
 
@@ -93,6 +108,7 @@ CHECKS: tuple[tuple[str, Callable[[], None]], ...] = (
     ("Deno runtime", _check_deno),
     ("yt-dlp", _check_yt_dlp),
     ("SSL certificates", _check_ssl_certs),
+    ("Audio CD support", _check_cd_support),
     ("Audio pipeline", _check_audio_pipeline),
     ("Tk and audio mixer", _check_tk_and_mixer),
 )

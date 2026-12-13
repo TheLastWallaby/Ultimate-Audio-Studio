@@ -329,27 +329,28 @@ def test_cd_export_removes_only_tracks_this_app_made(tmp_path: Path) -> None:
     assert _names(cd) == ["00_UAS_export.json", "01 - song0.wav", "Family Recording.wav", "my notes.txt"]
 
 
-def test_cancelling_the_cd_length_question_removes_nothing(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+def test_oversized_cd_stops_without_touching_previous_files(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+    """A playlist that cannot fit must never start recording."""
     cd = tmp_path / "cd"
     cd.mkdir()
     previous_export(cd, "01 - Old.wav")
-    answers = iter(["clear", "no"])  # "Remove them and start fresh", then Cancel at the 80-minute question
 
     with (
         patch.object(studio.export_ctrl, "get_cd_burn_folder", return_value=str(cd)),
         patch.object(studio.export_ctrl, "get_playlist_duration", return_value=81 * 60.0),
-        patch("app.ui.dialogs.ask_choice", side_effect=lambda *_a, **_k: next(answers)),
+        patch("app.ui.dialogs.show_warning") as warning,
         patch.object(studio.export_ctrl, "start_cd_export") as start,
     ):
         studio._export_to_cd([_make_song(tmp_path)], False)
         _pump_until(studio, lambda: studio.busy_reason() is None and str(studio.btn_export.cget("state")) == "normal")
 
     start.assert_not_called()
-    assert list(answers) == []  # both questions were asked
+    assert warning.call_args.args[1] == "Playlist Too Long"
     assert _names(cd) == ["00_UAS_export.json", "01 - Old.wav"]
 
 
-def test_cd_export_hands_the_removal_to_the_export_job(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+def test_cd_burn_never_offers_to_delete_previous_exports(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+    """Desktop exports from past versions stay untouched."""
     cd = tmp_path / "cd"
     cd.mkdir()
     previous_export(cd, "01 - Old.wav")
@@ -365,8 +366,8 @@ def test_cd_export_hands_the_removal_to_the_export_job(studio: UltimateAudioStud
         _pump_until(studio, lambda: start.called)
         studio._end_export("done")
 
-    assert "1 track(s)" in ask.call_args[0][2]  # the user's own file is not counted
-    assert start.call_args.kwargs["clear_existing"] is True
+    ask.assert_not_called()
+    assert "clear_existing" not in start.call_args.kwargs
     assert _names(cd) == ["00_UAS_export.json", "01 - Old.wav", "my notes.txt"]  # the window itself deletes nothing
 
 

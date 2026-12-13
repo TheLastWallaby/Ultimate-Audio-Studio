@@ -261,6 +261,21 @@ class _Job:
         return bool((self.token and self.token.is_set()) or (self.closing and self.closing()))
 
 
+def encode_cd_track(
+    source: Path, dest: Path, level: bool, stats: dict[str, str] | None, token: CancelToken | None
+) -> bool | None:
+    """Return True for requested volume, False for fallback and None for failed conversion."""
+    # IMAPI consumes raw samples. A WAV header would play as a click at the start.
+    fmt = "s16le" if dest.suffix == ".pcm" else "wav"
+    args = ["-y", "-i", str(source)]
+    audio = ["-vn", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le"]
+    if level and _ffmpeg_to([*args, "-af", loudnorm_filter(stats), *audio], dest, fmt, token):
+        return True
+    if not (token and token.is_set()) and _ffmpeg_to([*args, *audio], dest, fmt, token):
+        return not level
+    return None
+
+
 def _prepare_track(job: _Job, source: Path, dest: Path) -> bool:
     """Return False only for a successful fallback at the original volume."""
     level = job.normalize
@@ -268,12 +283,9 @@ def _prepare_track(job: _Job, source: Path, dest: Path) -> bool:
     if job.stopping():
         raise InterruptedError
     if job.playlist is None:
-        args = ["-y", "-i", str(source)]
-        audio = ["-vn", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le"]
-        if level and _ffmpeg_to([*args, "-af", loudnorm_filter(stats), *audio], dest, "wav", job.token):
-            return True
-        if not job.stopping() and _ffmpeg_to([*args, *audio], dest, "wav", job.token):
-            return not level
+        result = encode_cd_track(source, dest, level, stats, job.token)
+        if result is not None:
+            return result
         raise _NotConvertible(source.name)
     mp3 = source.suffix.lower() == ".mp3"
     if mp3 and (not level or is_already_level(stats)):

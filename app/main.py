@@ -578,6 +578,9 @@ class UltimateAudioStudio(
 
     def request_close(self) -> None:
         """Window close button: warn before stopping a download, export, clip save, or import."""
+        if self.export_ctrl.writing_cd:
+            self.set_status("Please wait until your CD is finished before closing.")
+            return
         reason = self.busy_reason()
         if reason and not dialogs.ask_yes_no(
             self.root,
@@ -606,6 +609,9 @@ class UltimateAudioStudio(
         """Stop workers and discard all callbacks owned by the closing Tk interpreter."""
         if self._is_shutting_down:
             return
+        if not self.export_ctrl.cancel():
+            self.set_status("Please wait until your CD is finished before closing.")
+            return
         self._is_shutting_down = True
         self._active_waveform_cancel.set()
         proc = self._active_waveform_proc
@@ -615,7 +621,6 @@ class UltimateAudioStudio(
             except OSError as err:
                 logger.warning("Could not stop waveform decoder: %s", err)
         self.download_ctrl.cancel()
-        self.export_ctrl.cancel()
         self.update_ctrl.cancel_staging()
         task_mgr.shutdown(wait=False, cancel_futures=True)
         network_task_mgr.shutdown(wait=False, cancel_futures=True)
@@ -973,11 +978,11 @@ class UltimateAudioStudio(
             "up or down in the list, or with ▲ Up and ▼ Down.\n"
             "• Save Song List: Saves the songs of the playlist as a text file in the 'Playlist Song Lists' "
             "folder inside your Music folder, so you can read or print it.\n"
-            "• USB Flash Drive: Plug in a USB flash drive, choose it from the list, and click 'Export Playlist Now'. "
+            "• USB Flash Drive: Select USB, plug in your drive, choose it from the list and click 'Export Playlist Now'. "
             "Songs are normalized and an M3U playlist file is created automatically for car stereos! "
             "Click 'Eject' before unplugging the drive.\n"
-            "• CD Burn: Creates CD-ready audio tracks on your Desktop in 'My_CD_Burn_Folder'. Burn them with "
-            "Windows Media Player's 'Burn' tab set to 'Audio CD' (not File Explorer's 'Send to').\n\n"
+            "• Audio CD: Insert a blank CD-R, choose CD and click 'Burn Audio CD'. "
+            "Leave the disc in the drive until you see 'Your CD is ready'.\n\n"
             "HANDY EXTRAS\n"
             "• Text Size: Click '🔠 Text Size' at the bottom of the window to make all text bigger.\n"
             "• Keyboard: Press Tab to move between buttons (a dotted outline shows where you are), then Enter to click."

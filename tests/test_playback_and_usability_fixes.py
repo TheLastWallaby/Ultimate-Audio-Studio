@@ -394,6 +394,9 @@ def test_usb_export_reports_a_drive_it_cannot_write_to(tmp_path: Path) -> None:
 
 
 def test_window_recovers_when_the_usb_drive_cannot_be_written(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+    """A failed USB copy restores the USB action."""
+    studio.export_var.set("USB")
+    studio.on_export_target_changed()
     (song,) = _library(studio, tmp_path / "lib", "song.mp3")
     drive = tmp_path / "usb"
     drive.mkdir()

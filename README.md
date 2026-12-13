@@ -12,7 +12,8 @@ A senior-friendly, linear-workflow desktop audio application designed for simple
   - Set start and end points with single clicks to test and save custom audio clips.
 - **Step 3: Playlists & Export**
   - Organize songs into multiple playlists.
-  - Export playlists to external drives (USB) or target folders.
+  - Export playlists to USB drives.
+  - To make an audio CD, insert a blank CD-R in a CD burner. **CD** is selected at startup. Click **Burn Audio CD**. Wait for **Your CD is ready** before removing it.
 - **Automatic Updates on Launch**
   - Silently checks GitHub for new releases on startup.
   - Accessible update modal with live download progress bar.
