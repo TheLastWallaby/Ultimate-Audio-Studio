@@ -35,6 +35,18 @@ class UsbTarget:
     free_bytes: int | None = None  # None when the drive would not say
 
 
+@dataclass(slots=True, frozen=True)
+class CdTarget:
+    """CD folder and capacity checks made before asking the export questions."""
+
+    folder: Path
+    previous: tuple[str, ...]
+    duration: float
+    needed: int
+    has_space: bool
+    free_bytes: int
+
+
 class ExportController:
     """Manages pre-flight checks and background workers for USB and CD audio exports.
 
@@ -88,9 +100,14 @@ class ExportController:
             free = None
         return UsbTarget(True, tuple(previous), previous_bytes, free)
 
-    def estimate_cd_bytes(self, playlist_files: Sequence[str], duration_fn: DurationFn | None) -> int:
-        """Bytes the CD tracks (uncompressed audio) of these songs need, with 15 MB to spare."""
-        return int(self.get_playlist_duration(playlist_files, duration_fn) * _CD_BYTES_PER_SEC) + _SPARE_BYTES
+    def inspect_cd_target(self, files: Sequence[str], duration_fn: DurationFn) -> CdTarget:
+        """Read the burn folder and compute the duration and capacity once on a worker."""
+        folder = self.get_cd_burn_folder()
+        previous = tuple(self.previous_export_files(folder))
+        duration = self.get_playlist_duration(files, duration_fn)
+        needed = int(duration * _CD_BYTES_PER_SEC) + _SPARE_BYTES
+        has_space, free = self.check_usb_space(folder, needed)
+        return CdTarget(Path(folder), previous, duration, needed, has_space, free)
 
     @staticmethod
     def is_ntfs(fs_type: str | None) -> bool:

@@ -291,9 +291,8 @@ class UltimateAudioStudio(
         self._install_exception_hooks()
         self._watch_settings_changes()
 
-        task_mgr.submit_task(self.library_ctrl.recover_stranded_deletes, self.library_folder)
         self.load_playlists()
-        self.refresh_library()
+        self._open_library()
         self.set_status("Ready. Select a song on the left to play or trim.")
         self._timer_check_ffmpeg = self.root.after(300, self._check_ffmpeg)
         self._timer_update_check = self.root.after(1500, self._check_for_updates_on_launch)
@@ -378,13 +377,8 @@ class UltimateAudioStudio(
     def _load_settings(self) -> None:
         """Copy the saved preferences into the attributes the window is built from."""
         s = settings_mgr.get_settings()  # never raises: an unreadable file gives the defaults
-        if s.library_folder and Path(s.library_folder).is_dir():
+        if s.library_folder:
             self.library_folder = s.library_folder
-        elif s.library_folder and not _same_folder(s.library_folder, self.default_lib_path):
-            # On a drive or share that is not connected now: use the default folder for this session,
-            # but keep the user's choice so it is back once the drive is.
-            self._unavailable_library_folder = s.library_folder
-            self.root.after(800, self._report_unavailable_library_folder)
         self._saved_volume = s.volume
         self._saved_repeat = s.repeat_playlist
         self._saved_soften = s.soften_clip
@@ -427,6 +421,43 @@ class UltimateAudioStudio(
         if state == "normal":
             return {"maximized": False, "geometry": self.root.geometry()}
         return {}  # minimized or hidden: says nothing about how the user wants the window
+
+    def _open_library(self) -> None:
+        """Verify a saved or chosen folder and scan it without blocking the window."""
+        requested = self.library_folder
+        default = self.default_lib_path
+        self._library_meta_gen += 1
+        self._folder_request += 1
+        generation = self._folder_request
+
+        def _worker() -> None:
+            if self._is_shutting_down:
+                return
+            try:
+                offline = not _same_folder(requested, default) and not Path(requested).is_dir()
+            except OSError as err:
+                logger.warning("Could not check %s: %s", requested, err)
+                offline = True
+            folder = default if offline else requested
+            if self._is_shutting_down or requested != self.library_folder:
+                return
+            self.library_ctrl.recover_stranded_deletes(folder)
+            if not self._is_shutting_down:
+                files = self.library_ctrl.scan_files(folder)
+                self._safe_after(0, _show, folder, files, offline)
+
+        def _show(folder: str, files: list[str], offline: bool) -> None:
+            if self._is_shutting_down or requested != self.library_folder or generation != self._folder_request:
+                return
+            if offline:
+                self._unavailable_library_folder = requested
+                self.library_folder = folder
+                self.root.after(800, self._report_unavailable_library_folder)
+            self._library_unreachable = False
+            self.refresh_library(files=files)
+            self._relink_playlists()
+
+        task_mgr.submit_task(_worker)
 
     def _report_unavailable_library_folder(self) -> None:
         """Tell the user that their chosen music folder is not there, and how to get it back."""
@@ -562,6 +593,13 @@ class UltimateAudioStudio(
         ):
             self.set_status(f"Still working on {reason}. You can close the app when it has finished.", icon="⏳")
             return
+        if self._saving_playlists or self._save_timer:
+            self._close_after_save = True
+            self.set_status("Saving your playlists before closing...")
+            if self._save_timer:
+                self.root.after_cancel(self._save_timer)
+                self._start_playlist_save()
+            return
         self.on_close()
 
     def on_close(self) -> None:
@@ -585,7 +623,7 @@ class UltimateAudioStudio(
         self._waveform_queue.put_nowait(None)
         self._art_queue.put_nowait(None)
         self._save_settings()
-        self.save_playlists()
+        self._flush_playlists()
         try:
             self.library_ctrl.flush_pending_trash()
         except OSError as err:
@@ -619,7 +657,7 @@ class UltimateAudioStudio(
         """Persist everything before the updater swaps the executable and exits the process."""
         self.stop_audio()
         self._save_settings()
-        self.save_playlists()
+        self._flush_playlists()
         try:
             self.library_ctrl.flush_pending_trash()
         except Exception as e:

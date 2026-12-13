@@ -300,14 +300,15 @@ class _Batch:
     stopped: DriveProblem
 
 
-def _stage_track(job: _Job, stage: Path, source: Path, number: str) -> _Track:
+def _stage_track(job: _Job, stage: Path, path: str, number: str) -> _Track:
+    source = Path(path)
     stem = sanitize_filename(source.stem)
     suffix = ".wav" if job.playlist is None else ".mp3"
     dest = stage / unused_path(job.folder / f"{number} - {stem}{suffix}").name
     levelled = _prepare_track(job, source, dest)
     if job.stopping():
         raise InterruptedError
-    duration = job.duration(str(source)) if job.duration else 0.0
+    duration = job.duration(path) if job.duration else 0.0
     return _Track(dest, stem, duration, levelled)
 
 
@@ -338,7 +339,7 @@ def _collect_tracks(
             if source.stat().st_size == 0:
                 skipped.append(f"{source.name} (empty file)")
                 continue
-            track = _stage_track(job, stage, source, f"{index:0{width}d}")
+            track = _stage_track(job, stage, path, f"{index:0{width}d}")
             tracks.append(track)
             if not track.levelled:
                 unlevelled.append(source.name)

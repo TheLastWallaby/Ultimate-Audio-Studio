@@ -8,9 +8,11 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from app.config import YT_CACHE_DIR, atomic_save_json, log_error
+from app.models import TrackMetadata
 
 CACHE_FILE_NAME = "persistent_audio_cache.json"
 SAVE_DEBOUNCE_SEC = 2.0
@@ -43,6 +45,7 @@ class CacheManager:
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
         self._meta_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._recent_keys: dict[str, str] = {}
         self._peaks_cache: OrderedDict[str, list[float]] = OrderedDict()
         # Songs whose waveform could not be made in this session. Not saved: the cause may be gone
         # at the next start (a busy PC, a drive that was slow to answer).
@@ -123,47 +126,63 @@ class CacheManager:
             self.save_to_disk(force=True)
 
     @staticmethod
-    def _make_key(filepath: str | None) -> str | None:
-        if not filepath or not os.path.exists(filepath):
+    def _make_key(filepath: str | Path | None) -> str | None:
+        if not filepath:
             return None
+        path = Path(filepath)
         try:
-            mtime = int(os.path.getmtime(filepath))
-            size = os.path.getsize(filepath)
-            norm_path = os.path.abspath(filepath).lower()
-            return f"{norm_path}::{mtime}::{size}"
-        except Exception:
+            stat = path.stat()
+        except (ValueError, OSError):
             return None
+        return f"{str(path.absolute()).lower()}::{int(stat.st_mtime)}::{stat.st_size}"
 
-    def get_metadata(self, filepath: str) -> dict[str, Any] | None:
+    def preview_metadata(self, filepath: str | Path) -> dict[str, object] | None:
+        """Read an unverified display hint. The worker checks the file before use."""
+        path = Path(filepath)
         with self._lock:
-            key = self._make_key(filepath)
+            key = self._recent_keys.get(str(path.absolute()).lower())
+            return dict(self._meta_cache[key]) if key is not None and key in self._meta_cache else None
+
+    def get_metadata(self, filepath: str | Path) -> dict[str, object] | None:
+        """Validate outside the cache lock so one slow drive cannot stall other readers."""
+        path = Path(filepath)
+        key = self._make_key(path)
+        with self._lock:
             if key and key in self._meta_cache:
                 self._meta_cache.move_to_end(key)
+                self._recent_keys[key.rsplit("::", 2)[0]] = key
                 return dict(self._meta_cache[key])
             return None
 
-    def set_metadata(self, filepath: str, data: Mapping[str, Any] | Any) -> None:
-        """Store metadata fields, merging with any existing fields (e.g. loudness) for the file."""
+    def set_metadata(self, filepath: str | Path, data: Mapping[str, object] | TrackMetadata) -> None:
+        """Merge metadata fields for the current revision of a song."""
+        path = Path(filepath)
+        key = self._make_key(path)
+        if not key or not data:
+            return
+        new_fields = data.to_dict() if isinstance(data, TrackMetadata) else dict(data)
         with self._lock:
-            key = self._make_key(filepath)
-            if not key or not data:
-                return
-            new_fields = dict(data.to_dict()) if hasattr(data, "to_dict") and callable(data.to_dict) else dict(data)
             merged = {**self._meta_cache.pop(key, {}), **new_fields}
             while len(self._meta_cache) >= self.max_meta_entries:
-                self._meta_cache.popitem(last=False)
+                evicted, _ = self._meta_cache.popitem(last=False)
+                prefix = evicted.rsplit("::", 2)[0]
+                if self._recent_keys.get(prefix) == evicted:
+                    del self._recent_keys[prefix]
             self._meta_cache[key] = merged
+            self._recent_keys[key.rsplit("::", 2)[0]] = key
         self._schedule_save()
 
-    def get_duration(self, filepath: str) -> float | None:
-        with self._lock:
-            meta = self.get_metadata(filepath)
-            if meta and "duration" in meta:
-                try:
-                    return float(meta["duration"])
-                except (ValueError, TypeError):
-                    pass
-            return None
+    def get_duration(self, filepath: str | Path) -> float | None:
+        """Return the length stored for the current file."""
+        path = Path(filepath)
+        meta = self.get_metadata(path)
+        value = meta.get("duration") if meta else None
+        if isinstance(value, (float, int, str)):
+            try:
+                return float(value)
+            except ValueError:
+                return None
+        return None
 
     def set_duration(self, filepath: str, duration: float) -> None:
         self.set_metadata(filepath, {"duration": float(duration)})
@@ -187,16 +206,18 @@ class CacheManager:
         self.set_metadata(filepath, {"loudnorm": dict(stats)})
 
     def get_peaks(self, filepath: str) -> list[float] | None:
+        """Read peaks for the current file revision."""
+        key = self._make_key(filepath)
         with self._lock:
-            key = self._make_key(filepath)
             if key and key in self._peaks_cache:
                 self._peaks_cache.move_to_end(key)
                 return list(self._peaks_cache[key])
             return None
 
     def set_peaks(self, filepath: str, peaks: list[float]) -> None:
+        """Cache a copy of the waveform for the current file revision."""
+        key = self._make_key(filepath)
         with self._lock:
-            key = self._make_key(filepath)
             if not key or not peaks:
                 return
             while len(self._peaks_cache) >= self.max_mem_entries:
@@ -206,15 +227,16 @@ class CacheManager:
 
     def set_no_waveform(self, filepath: str) -> None:
         """Remember, until the app closes or the file changes, that no waveform could be made of it."""
+        key = self._make_key(filepath)
         with self._lock:
-            key = self._make_key(filepath)
             if key:
                 self._no_waveform.add(key)
 
     def has_no_waveform(self, filepath: str) -> bool:
         """True when making this file's waveform already failed in this session."""
+        key = self._make_key(filepath)
         with self._lock:
-            return self._make_key(filepath) in self._no_waveform
+            return key in self._no_waveform
 
     def invalidate(self, filepath: str) -> None:
         """Remove any entries associated with filepath regardless of mtime."""
@@ -222,7 +244,8 @@ class CacheManager:
             return
         removed = False
         with self._lock:
-            norm = os.path.abspath(filepath).lower()
+            norm = str(Path(filepath).absolute()).lower()
+            self._recent_keys.pop(norm, None)
             prefix = f"{norm}::"
             meta_keys = [k for k in list(self._meta_cache.keys()) if k.startswith(prefix) or k == norm]
             for k in meta_keys:

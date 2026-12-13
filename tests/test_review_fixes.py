@@ -852,9 +852,9 @@ def test_typing_in_the_search_box_and_redrawing_the_lists_do_not_touch_the_disk(
     _set_playlist(studio, [studio._library_row_path("file3.mp3"), studio._library_row_path("file4.mp3")])
     studio.entry_search.insert(0, "tune 2")
 
-    with _disk_checks_on_this_thread() as noticed:  # the counter does see what the old code did per row
-        studio._cached_duration(studio._library_row_path("file0.mp3"), probe=False)
-    assert len(noticed) >= 3
+    with _disk_checks_on_this_thread() as noticed:
+        assert studio._cached_duration(studio._library_row_path("file0.mp3"), probe=False) == 61.0
+    assert noticed == []
 
     with _disk_checks_on_this_thread() as disk:
         studio.apply_library_filter()

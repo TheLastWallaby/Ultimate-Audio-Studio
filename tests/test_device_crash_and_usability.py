@@ -507,6 +507,7 @@ def test_cd_export_is_not_started_without_room_for_the_tracks(studio: UltimateAu
         patch.object(studio.export_ctrl, "start_cd_export") as start,
     ):
         studio._export_to_cd([song], False)
+        _pump(studio.root, lambda: warning.called)
 
     start.assert_not_called()
     assert warning.call_args[0][1] == "Not Enough Space on This Computer"
@@ -523,6 +524,7 @@ def test_cd_folder_that_cannot_be_made_is_explained(studio: UltimateAudioStudio,
         patch.object(studio.export_ctrl, "start_cd_export") as start,
     ):
         studio._export_to_cd([song], False)
+        _pump(studio.root, lambda: explained.called)
 
     start.assert_not_called()
     assert explained.call_args[0][2] == "export"
@@ -604,7 +606,7 @@ def test_usb_export_needs_space_while_keeping_the_previous_songs(studio: Ultimat
     from app.controllers.export_controller import UsbTarget
 
     (song,) = _library(studio, tmp_path / "lib", "song.mp3")
-    needed = studio.export_ctrl.estimate_playlist_bytes([song], studio._cached_duration_only, False)
+    needed = studio.export_ctrl.estimate_playlist_bytes([song], studio._cached_duration, False)
     old = (str(tmp_path / "01 - Old.mp3"),)
     target = UsbTarget(True, old, previous_bytes=needed, free_bytes=0)
 
@@ -613,7 +615,7 @@ def test_usb_export_needs_space_while_keeping_the_previous_songs(studio: Ultimat
         patch("app.ui.dialogs.show_warning") as warning,
         patch.object(studio.export_ctrl, "start_usb_export") as start,
     ):
-        studio._usb_target_checked([song], False, "USB", str(tmp_path), "Trip", target)
+        studio._usb_target_checked([song], False, "USB", str(tmp_path), "Trip", target, needed, studio._cached_duration)
     start.assert_not_called()
     assert warning.call_args[0][1] == "Not Enough Space on the USB Drive"
 
@@ -621,7 +623,7 @@ def test_usb_export_needs_space_while_keeping_the_previous_songs(studio: Ultimat
         patch("app.ui.dialogs.ask_choice", return_value="replace"),
         patch.object(studio.export_ctrl, "start_usb_export") as start,
     ):
-        studio._usb_target_checked([song], False, "USB", str(tmp_path), "Trip", target)
+        studio._usb_target_checked([song], False, "USB", str(tmp_path), "Trip", target, needed, studio._cached_duration)
     start.assert_not_called()
 
 

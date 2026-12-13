@@ -16,6 +16,7 @@ import pygame
 from app.config import PLAYLISTS_PATH, log_error, sanitize_filename
 from app.controllers.playlist_controller import (
     SONG_LISTS_FOLDER,
+    PlaylistController,
     PlaylistLoadResult,
     playlist_text,
     save_playlist_text,
@@ -70,15 +71,20 @@ class PlaylistMixin(AppBase):
 
     # True while saving keeps failing, so the warning is shown once and not after every change.
     _playlist_save_failing = False
+    _save_timer: str | None = None
+    _save_request = 0
+    _close_after_save = False
+    _saving_playlists = False
+    _relink_request = 0
     # Tk ``after`` id of the pending move past a missing playlist song (cancelled by any stop).
     _pl_skip_timer: str | None = None
 
     def load_playlists(self) -> None:
+        """Display saved playlists and check moved tracks in the background."""
         result = self.playlist_ctrl.load(PLAYLISTS_PATH)
         saved_active = getattr(self, "_saved_active_playlist", "")
         if saved_active in self.playlists:
             self.active_playlist_name = saved_active
-        self._relink_playlists()
         self.refresh_playlist_dropdown()
         self.refresh_playlist_listbox()
         if result.needs_notice:
@@ -128,13 +134,38 @@ class PlaylistMixin(AppBase):
             f"again.{kept}",
         )
 
-    def _relink_playlists(self) -> int:
-        """Reconnect playlist songs that moved into the current Library folder (same file name)."""
-        relinked = self.playlist_ctrl.relink_missing(self.library_folder)
-        if relinked:
+    def _relink_playlists(self) -> None:
+        """Inspect a private copy so a disconnected drive cannot block editing."""
+        self._relink_request += 1
+        request = self._relink_request
+        folder = self.library_folder
+        if not any(self.playlists.values()):
+            return
+        before = {name: list(tracks) for name, tracks in self.playlists.items()}
+
+        def _worker() -> None:
+            if self._is_shutting_down or request != self._relink_request:
+                return
+            copy = PlaylistController(None)
+            copy.playlists = {name: list(tracks) for name, tracks in before.items()}
+            count = copy.relink_missing(folder)
+            if count and not self._is_shutting_down:
+                self._safe_after(0, _apply, copy.playlists, count)
+
+        def _apply(updated: dict[str, list[str]], count: int) -> None:
+            if self._is_shutting_down or request != self._relink_request or folder != self.library_folder:
+                return
+            if before != self.playlists:
+                self._relink_playlists()
+                return
+            for name, tracks in updated.items():
+                self.playlists[name][:] = tracks
             self.save_playlists()
-            self.set_status(f"Reconnected {relinked} playlist song(s) found in your Library folder.")
-        return int(relinked)
+            self.refresh_playlist_listbox()
+            self._warm_library_metadata()
+            self.set_status(f"Reconnected {count} playlist song(s) found in your Library folder.")
+
+        task_mgr.submit_task(_worker)
 
     def _resync_playlist_index(self) -> None:
         """After songs were removed or restored outside the playlist tools, point playlist_index back at
@@ -146,8 +177,57 @@ class PlaylistMixin(AppBase):
             self.playlist_index = tracks.index(self.selected_file_path)
 
     def save_playlists(self) -> None:
-        """Save the playlists, warning the user (once per run of failures) when that did not work."""
-        if self.playlist_ctrl.save(PLAYLISTS_PATH):
+        """Coalesce rapid edits and keep at most one write in flight."""
+        self._save_request += 1
+        if self._save_timer:
+            self.root.after_cancel(self._save_timer)
+        self._save_timer = self.root.after(150, self._start_playlist_save)
+
+    def _start_playlist_save(self) -> None:
+        self._save_timer = None
+        if self._is_shutting_down or self._saving_playlists:
+            return
+        request = self._save_request
+        snapshot = self.playlist_ctrl.snapshot()
+        path = Path(PLAYLISTS_PATH)
+        self._saving_playlists = True
+
+        def _worker() -> None:
+            ok = self.playlist_ctrl.save(path, snapshot)
+            self._safe_after(0, self._playlist_saved, request, ok)
+
+        def _failed(_err: Exception) -> None:
+            self._safe_after(0, self._playlist_saved, request, False)
+
+        if task_mgr.submit_task(_worker, on_error=_failed) is None:
+            self._playlist_saved(request, False)
+
+    def _playlist_saved(self, request: int, ok: bool) -> None:
+        self._saving_playlists = False
+        if self._is_shutting_down:
+            return
+        if request != self._save_request:
+            if not self._save_timer:
+                self._start_playlist_save()
+            return
+        closing, self._close_after_save = self._close_after_save, False
+        self._report_playlist_save(ok)
+        if closing:
+            if ok:
+                self.on_close()
+            else:
+                self.set_status("Playlists could not be saved. Check your Music folder before closing.")
+
+    def _flush_playlists(self) -> None:
+        """Finish the last revision before Windows closes or replaces the process."""
+        self._save_request += 1
+        if self._save_timer:
+            self.root.after_cancel(self._save_timer)
+            self._save_timer = None
+        self._report_playlist_save(self.playlist_ctrl.save(PLAYLISTS_PATH))
+
+    def _report_playlist_save(self, ok: bool) -> None:
+        if ok:
             self._playlist_save_failing = False
             return
         already_warned = self._playlist_save_failing
@@ -196,6 +276,7 @@ class PlaylistMixin(AppBase):
         self.lbl_pl_total.config(text=text, fg=COLOR_DANGER_TEXT if too_long else TEXT_MUTED)
 
     def on_playlist_selected(self, _event: tk.Event[tk.Misc] | None = None) -> None:
+        """Show the selected playlist and refresh its track details in the background."""
         name = self.playlist_var.get()
         if name in self.playlists:
             self.active_playlist_name = name
@@ -203,6 +284,7 @@ class PlaylistMixin(AppBase):
             if self.is_playing_playlist:
                 self.stop_audio()
             self.refresh_playlist_listbox()
+            self._warm_library_metadata()
             self._schedule_settings_save()
             self.set_status(f"Switched to playlist: {name}")
 

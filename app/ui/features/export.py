@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from app.config import sanitize_filename
-from app.controllers.export_controller import UsbTarget
+from app.controllers.export_controller import CdTarget, DurationFn, UsbTarget
 from app.core.task_manager import task_mgr
 from app.models import DriveInfo
 from app.platform_utils import find_windows_media_player, list_removable_drives
@@ -205,6 +205,9 @@ class ExportMixin(AppBase):
                 f"Could not eject drive ({choice}):\n{msg}\n\nPlease ensure no open files or Explorer windows are accessing it.",
             )
 
+    def _preflight_failed(self, err: Exception) -> None:
+        self._safe_after(0, self._export_error, str(err))
+
     def export_playlist(self) -> None:
         """Check on a worker which songs are there and how long they are, then ask the export questions.
 
@@ -221,20 +224,19 @@ class ExportMixin(AppBase):
         self.set_busy(True, f"Checking {len(files)} song(s) before exporting...")
 
         def _worker() -> None:
-            present: list[str] = []
+            durations: dict[str, float] = {}
             for path in files:
                 if self._is_shutting_down:
                     return
-                if Path(path).exists():
-                    present.append(path)
-                    self._cached_duration(path)  # the disk-space and 80-minute checks need the lengths
-            self._safe_after(0, self._export_songs_checked, files, present, playlist)
+                if path and path not in durations and Path(path).exists():
+                    durations[path] = self._cached_duration(path)
+            self._safe_after(0, self._export_songs_checked, files, durations, playlist)
 
-        if task_mgr.submit_task(_worker) is None:  # the app is closing
+        if task_mgr.submit_task(_worker, on_error=self._preflight_failed) is None:  # the app is closing
             self.btn_export.config(text=EXPORT_BUTTON_TEXT, state=tk.NORMAL)
             self.set_busy(False)
 
-    def _export_songs_checked(self, files: list[str], present: list[str], playlist: str) -> None:
+    def _export_songs_checked(self, files: list[str], durations: dict[str, float], playlist: str) -> None:
         """Say which songs cannot be found before anything is asked about, or done to, the drive.
 
         An export of songs that are all missing would otherwise remove the previous export from the
@@ -244,6 +246,7 @@ class ExportMixin(AppBase):
         self.btn_export.config(text=EXPORT_BUTTON_TEXT, state=tk.NORMAL)
         self.set_busy(False)
         plug_in = "If your music is on a USB drive or memory card, plug it in and export the playlist again."
+        present = [path for path in files if path in durations]
         if not present:
             self.set_status("Nothing was exported: the songs of this playlist could not be found.", icon="⚠️")
             dialogs.show_warning(
@@ -253,8 +256,7 @@ class ExportMixin(AppBase):
                 f"was exported.\n\n{plug_in}\n\nOtherwise, remove the missing songs (marked ⚠️) from the playlist.",
             )
             return
-        found = set(present)
-        missing = [Path(path).name for path in files if path not in found]
+        missing = [Path(path).name for path in files if path not in durations]
         if missing and not dialogs.ask_yes_no(
             self.root,
             "Some Songs Could Not Be Found",
@@ -267,20 +269,21 @@ class ExportMixin(AppBase):
         ):
             self.set_status("Nothing was exported.")
             return
-        self._export_after_preflight(present, playlist)
+        self._export_after_preflight(present, playlist, durations.__getitem__)
 
-    def _cached_duration_only(self, path: str) -> float:
-        return self._cached_duration(path, probe=False)
-
-    def _export_after_preflight(self, files: list[str], playlist: str | None = None) -> None:
+    def _export_after_preflight(
+        self, files: list[str], playlist: str | None = None, duration: DurationFn | None = None
+    ) -> None:
         """Export ``files`` as ``playlist`` (the playlist that is showing when none is named)."""
         normalize = bool(self.even_volume.get())
         if self.export_var.get() == "USB":
-            self._export_to_usb(files, normalize, playlist or self.active_playlist_name)
+            self._export_to_usb(files, normalize, playlist or self.active_playlist_name, duration)
         else:
-            self._export_to_cd(files, normalize)
+            self._export_to_cd(files, normalize, duration)
 
-    def _export_to_usb(self, files: list[str], normalize: bool, playlist: str | None = None) -> None:
+    def _export_to_usb(
+        self, files: list[str], normalize: bool, playlist: str | None = None, duration: DurationFn | None = None
+    ) -> None:
         """Check the chosen drive on a worker, then ask the export questions (``_usb_target_checked``).
 
         ``playlist`` names the folder and the M3U the songs go into; without it, the playlist that
@@ -323,14 +326,28 @@ class ExportMixin(AppBase):
 
         def _worker() -> None:
             target = self.export_ctrl.inspect_usb_target(drive_root, playlist)
-            self._safe_after(0, self._usb_target_checked, files, normalize, choice, drive_root, playlist, target)
+            if self._is_shutting_down:
+                return
+            lengths = duration or self._cached_duration
+            needed = self.export_ctrl.estimate_playlist_bytes(files, lengths, normalize) if target.connected else 0
+            self._safe_after(
+                0, self._usb_target_checked, files, normalize, choice, drive_root, playlist, target, needed, lengths
+            )
 
-        if task_mgr.submit_task(_worker) is None:  # the app is closing
+        if task_mgr.submit_task(_worker, on_error=self._preflight_failed) is None:  # the app is closing
             self.btn_export.config(text=EXPORT_BUTTON_TEXT, state=tk.NORMAL)
             self.set_busy(False)
 
     def _usb_target_checked(
-        self, files: list[str], normalize: bool, choice: str, drive_root: str, playlist: str, target: UsbTarget
+        self,
+        files: list[str],
+        normalize: bool,
+        choice: str,
+        drive_root: str,
+        playlist: str,
+        target: UsbTarget,
+        est_bytes: int,
+        duration: DurationFn,
     ) -> None:
         """Ask every remaining question about the drive (nothing on it is touched yet), then start."""
         self.btn_export.config(text=EXPORT_BUTTON_TEXT, state=tk.NORMAL)
@@ -363,7 +380,6 @@ class ExportMixin(AppBase):
                 return
             clear_existing = answer == "replace"
 
-        est_bytes = self.export_ctrl.estimate_playlist_bytes(files, self._cached_duration_only, normalize)
         if target.free_bytes is not None:
             free_bytes = target.free_bytes
             if free_bytes < est_bytes:
@@ -391,21 +407,39 @@ class ExportMixin(AppBase):
             ),
             on_error=lambda err: self._safe_after(0, self._export_error, err),
             is_shutting_down_fn=lambda: self._is_shutting_down,
-            duration_fn=self._cached_duration,
+            duration_fn=duration,
             on_cancelled=lambda done, tot: self._safe_after(0, self._export_cancelled, done, tot, "USB"),
             clear_existing=clear_existing,
         )
 
-    def _export_to_cd(self, files: list[str], normalize: bool) -> None:
-        """Ask the CD export questions (nothing is removed or written before they are answered), then start."""
-        try:
-            cd_folder = self.export_ctrl.get_cd_burn_folder()
-        except OSError as err:
-            logger.error("The CD folder could not be made: %s", err)
-            show_friendly_error(self.root, err, "export")
-            return
-        # Only tracks this app made count (and are ever removed); other files in the folder are the user's.
-        previous = self.export_ctrl.previous_export_files(cd_folder)
+    def _export_to_cd(self, files: list[str], normalize: bool, duration: DurationFn | None = None) -> None:
+        """Check the destination on a worker before offering any changes."""
+        self.btn_export.config(text="Checking CD folder...", state=tk.DISABLED)
+        self.set_busy(True, "Checking space for the CD tracks...")
+
+        def _worker() -> None:
+            if self._is_shutting_down:
+                return
+            try:
+                target = self.export_ctrl.inspect_cd_target(files, duration or self._cached_duration)
+            except OSError as err:
+                self._safe_after(0, self._cd_check_failed, err)
+                return
+            self._safe_after(0, self._cd_target_checked, files, normalize, target)
+
+        if task_mgr.submit_task(_worker, on_error=self._preflight_failed) is None:
+            self._end_export("Nothing was exported.")
+
+    def _cd_check_failed(self, err: OSError) -> None:
+        self._end_export("The CD folder could not be checked.")
+        logger.error("CD folder check failed: %s", err)
+        show_friendly_error(self.root, err, "export")
+
+    def _cd_target_checked(self, files: list[str], normalize: bool, target: CdTarget) -> None:
+        self.btn_export.config(text=EXPORT_BUTTON_TEXT, state=tk.NORMAL)
+        self.set_busy(False)
+        cd_folder = str(target.folder)
+        previous = target.previous
         clear_existing = False
         if previous:
             answer = dialogs.ask_choice(
@@ -426,9 +460,8 @@ class ExportMixin(AppBase):
             clear_existing = answer == "clear"
 
         # CD tracks are uncompressed, about 10 MB a minute: a full CD needs some 800 MB on this computer.
-        needed = self.export_ctrl.estimate_cd_bytes(files, self._cached_duration_only)
-        has_space, free_bytes = self.export_ctrl.check_usb_space(cd_folder, needed)
-        if not has_space:
+        needed, free_bytes = target.needed, target.free_bytes
+        if not target.has_space:
             dialogs.show_warning(
                 self.root,
                 "Not Enough Space on This Computer",
@@ -440,7 +473,7 @@ class ExportMixin(AppBase):
             return
 
         # 80-minute CD capacity validation
-        total_sec = self.export_ctrl.get_playlist_duration(files, self._cached_duration_only)
+        total_sec = target.duration
         if total_sec > 80 * 60 and not dialogs.ask_yes_no(
             self.root,
             "Playlist Is Longer Than One CD",

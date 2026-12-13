@@ -711,12 +711,14 @@ def test_deleting_a_playlist_offers_undo_and_undo_saves_it_again(studio: Ultimat
     with patch("app.ui.dialogs.ask_yes_no", return_value=True):
         studio.delete_playlist()
 
+    _pump(studio, lambda: saved.exists())
     assert "Car" not in json.loads(saved.read_text(encoding="utf-8"))
     assert studio.btn_undo.winfo_manager() == "pack"
     assert "Press Undo" in studio.status.cget("text")
 
     studio.btn_undo.invoke()
 
+    _pump(studio, lambda: "Car" in json.loads(saved.read_text(encoding="utf-8")))
     assert [Path(p).name for p in json.loads(saved.read_text(encoding="utf-8"))["Car"]] == ["One.mp3", "Two.mp3"]
     assert studio.active_playlist_name == "Car"
     assert studio.playlist_var.get() == "Car"

@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -22,6 +23,14 @@ logger = logging.getLogger(__name__)
 LAST_GOOD_SUFFIX = ".bak"
 # Folder (inside the Music folder) that "Save Song List" writes the text lists into.
 SONG_LISTS_FOLDER = "Playlist Song Lists"
+
+
+@dataclass(slots=True, frozen=True)
+class PlaylistSnapshot:
+    """Immutable copy of one revision to be written by a worker."""
+
+    revision: int
+    entries: tuple[tuple[str, tuple[str, ...]], ...]
 
 
 @dataclass(slots=True, frozen=True)
@@ -159,6 +168,10 @@ class PlaylistController:
     def __init__(self, app: object) -> None:
         self.app = app
         self._blocked_save: Path | None = None
+        self._write_lock = threading.Lock()
+        self._revision = 0
+        self._saved_snapshot: PlaylistSnapshot | None = None
+        self._saved_path: Path | None = None
         self.playlists: dict[str, list[str]] = {DEFAULT_PLAYLIST_NAME: []}
         self.active_playlist_name = DEFAULT_PLAYLIST_NAME
         self.playlist_index = 0
@@ -178,6 +191,8 @@ class PlaylistController:
         damaged_copy: Path | None = None
         partial: dict[str, list[str]] = {}
         self._blocked_save = None
+        self._saved_snapshot = None
+        self._revision += 1
         if path.exists():
             try:
                 loaded = _read_playlists(path)
@@ -213,18 +228,38 @@ class PlaylistController:
             saving_blocked=self._blocked_save is not None,
         )
 
-    def save(self, filepath: str | Path) -> bool:
-        """Persist playlists to the JSON file atomically; False (after logging) when that failed."""
+    def snapshot(self) -> PlaylistSnapshot:
+        """Capture current edits on the UI thread without waiting for disk access."""
+        self._revision += 1
+        return PlaylistSnapshot(self._revision, tuple((key, tuple(tracks)) for key, tracks in self.playlists.items()))
+
+    def save(self, filepath: str | Path, snapshot: PlaylistSnapshot | None = None) -> bool:
+        """Serialize writes and discard obsolete jobs, including after a final flush."""
         path = Path(filepath)
-        if self._blocked_save == path.absolute():
-            logger.warning("Preserving unreadable playlists in %s", path)
-            return False
-        try:
-            atomic_save_json(path, self.playlists)
-        except (OSError, TypeError, ValueError) as err:
-            logger.error("The playlists could not be saved to %s: %s", filepath, err)
-            return False
-        return True
+        pending = snapshot or self.snapshot()
+        with self._write_lock:
+            if pending.revision != self._revision:
+                return True
+            if self._blocked_save == path.absolute():
+                logger.warning("Preserving unreadable playlists in %s", path)
+                return False
+            # Shutdown can follow the worker immediately. Avoid flushing the same bytes twice.
+            if (
+                snapshot is None
+                and self._saved_path == path.absolute()
+                and self._saved_snapshot
+                and pending.entries == self._saved_snapshot.entries
+            ):
+                return True
+            try:
+                atomic_save_json(path, dict(pending.entries))
+            except (OSError, TypeError, ValueError) as err:
+                logger.error("The playlists could not be saved to %s: %s", path, err)
+                self._saved_snapshot = None
+                return False
+            self._saved_snapshot = pending
+            self._saved_path = path.absolute()
+            return True
 
     def create_playlist(self, name: str) -> bool:
         """Create new empty playlist."""

@@ -114,6 +114,7 @@ class LibraryMixin(AppBase):
     _unavailable_library_folder: str | None = None
     # True while the Library watcher is reading the folder on a worker (one read at a time).
     _library_scan_running = False
+    _folder_request = 0
     # True when the Library folder could not be found the last time it was read (its drive was
     # unplugged while the app was open). The empty list then says so, not "Your Library is empty".
     _library_unreachable = False
@@ -135,9 +136,9 @@ class LibraryMixin(AppBase):
         unknown = [path for path in paths if path not in known]
         if len(unknown) <= SYNC_ROW_LIMIT:
             for path in unknown:
-                row = _remembered_row(path)
-                if row is not None:
-                    known[path] = row
+                details = cache_mgr.preview_metadata(path)
+                if details is not None:
+                    known[path] = _row_from_details(path, details)
         return [known.get(path) or _placeholder_row(path) for path in paths]
 
     def _library_row_path(self, filename: str) -> str:
@@ -275,6 +276,7 @@ class LibraryMixin(AppBase):
         ``files`` is the folder's song list when the caller has just read it (the Library watcher,
         which also says whether the folder was there).
         """
+        self._folder_request += 1
         if files is None:
             files = self.library_ctrl.scan_files(self.library_folder)
             self._library_unreachable = not files and not Path(self.library_folder).is_dir()
@@ -440,15 +442,15 @@ class LibraryMixin(AppBase):
 
     def _cached_duration(self, path: str | None, probe: bool = True) -> float:
         """Track duration from cache; with probe=False never touches the file (safe for list redraws)."""
-        if not path or not os.path.exists(path):
+        if not path:
             return 0.0
+        if not probe:
+            row = self._known_rows().get(path)
+            return row.seconds if row else 0.0
         dur = cache_mgr.get_duration(path)
         if dur is not None:
             return float(dur)
-        if not probe:
-            return 0.0
-        meta = read_track_metadata(path)
-        dur = meta.get("duration", 0.0)
+        dur = read_track_metadata(path).duration
         cache_mgr.set_duration(path, dur)
         return float(dur)
 
@@ -470,15 +472,14 @@ class LibraryMixin(AppBase):
         f = filedialog.askdirectory(
             initialdir=self.library_folder, title="Choose Your Music Library Folder", parent=self.root
         )
-        if f and os.path.isdir(f):
+        if f:
             self.library_folder = f
             self._unavailable_library_folder = None
             self._save_settings()
-            task_mgr.submit_task(self.library_ctrl.recover_stranded_deletes, f)
-            self.refresh_library()
-            self.set_status(f"Music folder changed to: {f}")
-            if self._relink_playlists():
-                self.refresh_playlist_listbox()
+            self.library_files = []
+            self.apply_library_filter()
+            self._open_library()
+            self.set_status(f"Music folder changed to {f}.")
 
     def open_library_folder(self) -> None:
         """Show the Library folder in File Explorer (the 📁 Folder button)."""

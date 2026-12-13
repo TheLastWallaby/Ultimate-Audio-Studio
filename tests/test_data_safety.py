@@ -226,15 +226,18 @@ def test_failed_playlist_save_warns_the_user_once(studio: UltimateAudioStudio) -
     ):
         studio.save_playlists()
         studio.save_playlists()
+        _pump_until(studio, lambda: warn.called)
     assert warn.call_count == 1
     assert "could not be saved" in warn.call_args[0][2]
 
     studio.save_playlists()  # saving works again, so a later failure is news again
+    _pump_until(studio, lambda: not studio._playlist_save_failing)
     with (
         patch.object(studio.playlist_ctrl, "save", return_value=False),
         patch("app.ui.dialogs.show_warning") as warn,
     ):
         studio.save_playlists()
+        _pump_until(studio, lambda: warn.called)
     assert warn.call_count == 1
 
 
@@ -339,6 +342,7 @@ def test_cancelling_the_cd_length_question_removes_nothing(studio: UltimateAudio
         patch.object(studio.export_ctrl, "start_cd_export") as start,
     ):
         studio._export_to_cd([_make_song(tmp_path)], False)
+        _pump_until(studio, lambda: studio.busy_reason() is None and str(studio.btn_export.cget("state")) == "normal")
 
     start.assert_not_called()
     assert list(answers) == []  # both questions were asked
@@ -358,6 +362,7 @@ def test_cd_export_hands_the_removal_to_the_export_job(studio: UltimateAudioStud
         patch.object(studio.export_ctrl, "start_cd_export") as start,
     ):
         studio._export_to_cd([_make_song(tmp_path)], False)
+        _pump_until(studio, lambda: start.called)
         studio._end_export("done")
 
     assert "1 track(s)" in ask.call_args[0][2]  # the user's own file is not counted
