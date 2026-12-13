@@ -403,36 +403,53 @@ def test_next_playlist_song_is_converted_while_this_one_plays(studio: UltimateAu
 
 
 def test_playlist_length_line() -> None:
+    """Keep total minutes visible even after an hour."""
+
     def rows(*seconds: float) -> list[SongRow]:
         return [SongRow(label="Song", seconds=s) for s in seconds]
 
     assert playlist_length_text([], for_cd=True) == ("", False)
-    assert playlist_length_text(rows(215.0), for_cd=False) == ("1 song · 4 min", False)
+    assert playlist_length_text(rows(215.0), for_cd=False) == ("1 song · 3 min 35 sec", False)
     assert playlist_length_text(rows(1500.0, 1500.0), for_cd=True) == (
-        "2 songs · 50 min of the 80 min one CD holds",
+        "2 songs · 50 min 00 sec · CD limit 80 min",
         False,
     )
     text, too_long = playlist_length_text(rows(3000.0, 2700.0), for_cd=True)
     assert too_long
-    assert text == "⚠️ 2 songs · 1 h 35 min: more than the 80 min one CD holds"
-    assert playlist_length_text(rows(3000.0, 2700.0), for_cd=False) == ("2 songs · 1 h 35 min", False)
+    assert text == "⚠️ 2 songs · 95 min 00 sec\nOver the 80 min CD limit. Remove at least 15 min 00 sec."
+    assert playlist_length_text(rows(3000.0, 2700.0), for_cd=False) == ("2 songs · 95 min 00 sec", False)
+
+
+def test_playlist_cd_limit_includes_exactly_eighty_minutes() -> None:
+    """Sum before rounding so even a fraction over the limit is visible."""
+    rows = [SongRow("A", seconds=2399.25), SongRow("B", seconds=2400.75)]
+    assert playlist_length_text(rows, for_cd=True) == ("2 songs · 80 min 00 sec · CD limit 80 min", False)
+    rows.append(SongRow("C", seconds=0.1))
+    text, too_long = playlist_length_text(rows, for_cd=True)
+    assert too_long
+    assert "80 min 01 sec" in text
+    assert "Remove at least 0 min 01 sec" in text
 
 
 def test_playlist_length_line_says_which_songs_are_not_counted() -> None:
+    """Identify incomplete totals when songs are missing or unmeasured."""
     rows = [SongRow("A", seconds=120.0), SongRow("B"), SongRow("C", seconds=300.0, missing=True)]
 
-    assert playlist_length_text(rows, for_cd=False) == ("3 songs · 2 min (2 not counted: length not known)", False)
+    assert playlist_length_text(rows, for_cd=False) == (
+        "3 songs · 2 min 00 sec (2 not counted: length not known)",
+        False,
+    )
 
 
 def test_playlist_length_is_shown_and_measured_against_a_cd(studio: UltimateAudioStudio, tmp_path: Path) -> None:
     """The default CD warning disappears when switching to USB."""
     paths = _songs(studio, tmp_path / "lib", "a.mp3", "b.mp3", seconds=2700.0)
     _set_playlist(studio, paths)
-    assert studio.lbl_pl_total.cget("text").startswith("⚠️ 2 songs · 1 h 30 min: more than the 80 min")
+    assert studio.lbl_pl_total.cget("text").startswith("⚠️ 2 songs · 90 min 00 sec\nOver the 80 min CD limit")
 
     studio.export_var.set("USB")
     studio.on_export_target_changed()
-    assert studio.lbl_pl_total.cget("text") == "2 songs · 1 h 30 min"
+    assert studio.lbl_pl_total.cget("text") == "2 songs · 90 min 00 sec"
     assert studio.cd_hint.winfo_manager() == ""
     assert studio.f_usb.winfo_manager() == "pack"
     assert "Export Playlist" in studio.btn_export.cget("text")

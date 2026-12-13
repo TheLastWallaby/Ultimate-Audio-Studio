@@ -38,9 +38,9 @@ MISSING_SONG_SKIP_MS = 350
 
 
 def _length_text(seconds: float) -> str:
-    """A playlist's length the way it is said: "52 min", "1 h 35 min" (part minutes count as one)."""
-    hours, minutes = divmod(math.ceil(seconds / 60), 60)
-    return f"{hours} h {minutes} min" if hours else f"{minutes} min"
+    """Round up once so a playlist just over the CD limit never appears to fit."""
+    minutes, remainder = divmod(math.ceil(seconds), 60)
+    return f"{minutes} min {remainder:02d} sec"
 
 
 def playlist_length_text(rows: Sequence[SongRow], for_cd: bool) -> tuple[str, bool]:
@@ -51,18 +51,18 @@ def playlist_length_text(rows: Sequence[SongRow], for_cd: bool) -> tuple[str, bo
     """
     if not rows:
         return "", False
-    seconds = sum(row.seconds for row in rows if not row.missing)
+    seconds = sum(row.seconds for row in rows if not row.missing and row.seconds > 0)
     unknown = sum(1 for row in rows if row.missing or row.seconds <= 0)
     songs = "1 song" if len(rows) == 1 else f"{len(rows)} songs"
     too_long = for_cd and seconds > CD_SECONDS
-    if too_long:
-        text = f"⚠️ {songs} · {_length_text(seconds)}: more than the {CD_SECONDS // 60} min one CD holds"
-    elif for_cd:
-        text = f"{songs} · {_length_text(seconds)} of the {CD_SECONDS // 60} min one CD holds"
-    else:
-        text = f"{songs} · {_length_text(seconds)}"
+    text = f"{songs} · {_length_text(seconds)}"
     if unknown:
         text += f" ({unknown} not counted: length not known)"
+    if too_long:
+        excess = _length_text(seconds - CD_SECONDS)
+        text = f"⚠️ {text}\nOver the {CD_SECONDS // 60} min CD limit. Remove at least {excess}."
+    elif for_cd:
+        text += f" · CD limit {CD_SECONDS // 60} min"
     return text, too_long
 
 
