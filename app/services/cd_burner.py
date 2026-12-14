@@ -15,6 +15,7 @@ from win32com.shell import shell
 from win32com.storagecon import STGM_READ, STGM_SHARE_DENY_WRITE
 
 from app.core.process_utils import CancelToken
+from app.services.cd_progress import BurnProgress, RawImage
 from app.services.cd_text import LEAD_IN, LEAD_OUT, PREGAP, RAW_BYTES, DiscText, disc_text, write_image
 from app.services.exporter import ExportReport, ProgressFn, StatusFn, encode_cd_track, measure_loudnorm
 
@@ -110,16 +111,18 @@ def _raw_writer(writer: _Writer) -> _RawWriter | None:
     return cast(_RawWriter, raw)
 
 
-def _raw_image(tracks: Sequence[Path], text: DiscText, token: CancelToken) -> tuple[Path, int]:
+def _raw_image(tracks: Sequence[Path], text: DiscText, token: CancelToken) -> RawImage:
     creator = Dispatch("IMAPI2.MsftRawCDImageCreator")
     creator.ResultingImageType = _RAW_96
     creator.DisableGaplessAudio = True
     stream = None
     try:
+        starts: list[int] = []
         for track in tracks:
             if token.is_set():
                 raise InterruptedError
-            creator.AddTrack(0, open_stream(track))
+            number = creator.AddTrack(0, open_stream(track))
+            starts.append(int(creator.TrackInfo(number).StartingLba))
         leadout = int(creator.StartOfLeadout)
         image = tracks[0].with_name("disc.bin")
         required = (LEAD_IN + PREGAP + leadout + LEAD_OUT) * RAW_BYTES
@@ -127,7 +130,7 @@ def _raw_image(tracks: Sequence[Path], text: DiscText, token: CancelToken) -> tu
             raise BurnError("There isn’t enough space on this computer to prepare the CD. Free up 2 GB and try again.")
         stream = creator.CreateResultImage().QueryInterface(pythoncom.IID_IStream)
         write_image(image, stream, text, leadout, token)
-        return image, leadout
+        return RawImage(image, tuple(starts), leadout)
     finally:
         # Drop the COM file handles even if the exception traceback retains this frame.
         stream = None
@@ -135,17 +138,18 @@ def _raw_image(tracks: Sequence[Path], text: DiscText, token: CancelToken) -> tu
 
 
 def _write_image(
-    raw: _RawWriter, image: Path, leadout: int, begin: Callable[[], bool], progress: ProgressFn, status: StatusFn
+    raw: _RawWriter, image: RawImage, begin: Callable[[], bool], progress: ProgressFn, status: StatusFn
 ) -> None:
     if not begin():
         raise InterruptedError
     raw.PrepareMedia()
     try:
         raw.RequestedSectorType = _RAW_96
-        if leadout > raw.LastPossibleStartOfLeadout:
+        if image.leadout > raw.LastPossibleStartOfLeadout:
             raise BurnError(TOO_LONG)
         status("Burning music and song names")
-        raw.WriteMedia(open_stream(image))
+        with BurnProgress(image, progress, status).listen(raw):
+            raw.WriteMedia(open_stream(image.path))
         progress(98)
         status("Finishing the CD")
     finally:
@@ -176,10 +180,10 @@ def _record_disc(
         return _AUDIO_ONLY
     status("Adding song names")
     text = disc_text(files, playlist)
-    image, leadout = _raw_image(tracks, text, token)
+    image = _raw_image(tracks, text, token)
     if token.is_set():
         raise InterruptedError
-    _write_image(raw, image, leadout, begin, progress, status)
+    _write_image(raw, image, begin, progress, status)
     if text.simplified:
         return "Some names were shortened or adjusted to fit on the CD."
     return ""

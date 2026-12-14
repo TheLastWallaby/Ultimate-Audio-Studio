@@ -7,6 +7,7 @@ datas = []
 # deno.exe is the JavaScript runtime yt-dlp needs for YouTube (installed by the yt-dlp[deno] extra).
 binaries = [('ffmpeg.exe', '.'), ('ffprobe.exe', '.'), (deno.find_deno_bin(), '.')]
 hiddenimports = [
+    'win32com.client.connect', 'win32com.server.util', 'win32com.server.policy',
     'pythoncom', 'pywintypes', 'win32com.client.dynamic', 'win32com.shell.shell',
     'certifi', 'tinytag', 'pygame', 'send2trash',
     'app.services.updater', 'app.ui.update_dialog', 'app.core.cache_manager',

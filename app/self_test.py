@@ -50,6 +50,7 @@ def _check_cd_support() -> None:
     from win32com.client.dynamic import Dispatch
 
     from app.services.cd_burner import open_stream
+    from app.services.cd_progress import BurnProgress, RawImage
     from app.services.cd_text import disc_text
 
     writer = Dispatch("IMAPI2.MsftDiscFormat2TrackAtOnce")
@@ -61,6 +62,11 @@ def _check_cd_support() -> None:
         sample = Path(folder) / "test.pcm"
         sample.write_bytes(bytes(2352 * 300))
         creator.AddTrack(0, open_stream(sample))
+        raw = Dispatch("IMAPI2.MsftDiscFormat2RawCD")
+        image = RawImage(sample, (int(creator.TrackInfo(1).StartingLba),), int(creator.StartOfLeadout))
+        with BurnProgress(image, lambda _: None, lambda _: None).listen(raw) as connected:
+            if not connected:
+                raise RuntimeError("Could not receive audio CD write notifications")
         del creator
         if not disc_text([str(sample)], "Test").symbols:
             raise RuntimeError("Could not open an audio CD track")

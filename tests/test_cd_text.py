@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import binascii
 import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Protocol, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
+from win32com.server.util import wrap
 
+from app.main import UltimateAudioStudio
 from app.models import TrackMetadata
 from app.services import cd_burner as cd
 from app.services import cd_text
@@ -48,9 +52,10 @@ def test_read_actual_windows_image(tmp_path: Path) -> None:
     tags = [TrackMetadata(title="Café on the corner", artist="One"), TrackMetadata(artist="Two")]
     with patch.object(cd_text, "read_track_metadata", side_effect=tags):
         text = cd_text.disc_text(["a.mp3", "Second.wav"], "Sunday")
-    path, leadout = cd._raw_image([first, second], text, threading.Event())
-    assert leadout == 750
-    stream = cast(_Stream, cd.open_stream(path))
+    image = cd._raw_image([first, second], text, threading.Event())
+    assert image.leadout == 750
+    assert image.starts == (0, 450)
+    stream = cast(_Stream, cd.open_stream(image.path))
 
     def sector(index: int) -> bytes:
         stream.Seek(index * 2448, 0)
@@ -94,7 +99,7 @@ def test_raw_recording(tmp_path: Path, failure: str) -> None:
     track.write_bytes(bytes(2352 * 300))
     with (
         patch.object(cd, "_raw_writer", return_value=raw),
-        patch.object(cd, "_raw_image", return_value=(track, 300)),
+        patch.object(cd, "_raw_image", return_value=cd.RawImage(track, (0,), 300)),
         patch.object(cd_text, "read_track_metadata", return_value=TrackMetadata()),
     ):
 
@@ -126,3 +131,133 @@ def test_drive_capability() -> None:
         raw.MediaPhysicallyBlank = False
         with pytest.raises(cd.BurnError):
             cd._raw_writer(writer)
+
+
+def _event(lba: int, action: int = 2) -> object:
+    return wrap(
+        SimpleNamespace(
+            _public_methods_=[],
+            _public_attrs_=["CurrentAction", "LastWrittenLba"],
+            CurrentAction=action,
+            LastWrittenLba=lba,
+        )
+    )
+
+
+def test_song_progress_during_write(tmp_path: Path) -> None:
+    """The bar and song number must change before Windows returns from WriteMedia."""
+    raw = MagicMock(LastPossibleStartOfLeadout=1200)
+    image = tmp_path / "disc.bin"
+    image.write_bytes(b"disc")
+    tracks = [tmp_path / "one.pcm", tmp_path / "two.pcm"]
+    for track, sectors in zip(tracks, (300, 750), strict=True):
+        track.write_bytes(bytes(sectors * 2352))
+    messages: list[str] = []
+    values: list[float] = []
+    with (
+        patch.object(cd, "_raw_writer", return_value=raw),
+        patch.object(cd, "_raw_image", return_value=cd.RawImage(image, (0, 450), 1200)),
+        patch("win32com.client.connect.SimpleConnection") as connection,
+    ):
+
+        def write(_stream: object) -> None:
+            for lba, song in [(0, 1), (299, 1), (449, 1), (450, 2), (901, 2)]:
+                sink = connection.call_args.args[1]
+                sink.Update(raw, _event(lba))
+                assert messages[-1] == f"Burning song {song} of 2"
+            assert 50 < values[0] < values[-1] < 98
+
+        raw.WriteMedia.side_effect = write
+        cd._record_disc(
+            MagicMock(),
+            tracks,
+            1200,
+            ["one.wav", "two.wav"],
+            "Mix",
+            threading.Event(),
+            lambda: True,
+            values.append,
+            messages.append,
+        )
+        connection.return_value.Disconnect.assert_called_once()
+        connection.call_args.args[1].Update(raw, _event(1150))
+    assert messages[-1] == "Finishing the CD"
+    assert values[-1] == 98
+
+
+def test_windows_progress_subscription(tmp_path: Path) -> None:
+    """Exercise Windows event registration and dispatch without selecting a drive."""
+    image = cd.RawImage(tmp_path / "disc.bin", (0, 450), 1200)
+    values: list[float] = []
+    messages: list[str] = []
+    sink = cd.BurnProgress(image, values.append, messages.append)
+    writer = cd.Dispatch("IMAPI2.MsftDiscFormat2RawCD")
+    with sink.listen(writer) as connected:
+        assert connected
+        listener = wrap(sink)
+        for sector, action in [(-1, 2), (0, 1), (299, 2), (599, 2), (599, 2), (0, 2), (1200, 3)]:
+            listener.Invoke(512, 0, 1, 0, writer, _event(sector, action))
+    assert values == [62, 74]
+    assert messages == ["Burning song 1 of 2", "Burning song 2 of 2"]
+
+
+def test_progress_unavailable(tmp_path: Path) -> None:
+    """A recorder without notifications must still write and finalize the CD once."""
+    image = cd.RawImage(tmp_path / "disc.bin", (0,), 300)
+    image.path.write_bytes(b"disc")
+    raw = MagicMock(LastPossibleStartOfLeadout=300)
+    values: list[float] = []
+    with patch(
+        "win32com.client.connect.SimpleConnection", side_effect=cd.pythoncom.com_error(-1, "unsupported", None, None)
+    ):
+        cd._write_image(raw, image, lambda: True, values.append, lambda _: None)
+    raw.WriteMedia.assert_called_once()
+    raw.ReleaseMedia.assert_called_once()
+    assert values == [98]
+
+
+def test_window_updates_while_drive_is_busy(studio: UltimateAudioStudio, tmp_path: Path) -> None:
+    """The second song and its progress reach Tk before the recorder returns."""
+    image = tmp_path / "test.bin"
+    image.write_bytes(b"disc")
+    studio.playlist_files = [str(image), str(image)]
+    studio.even_volume.set(False)
+    raw = MagicMock(LastPossibleStartOfLeadout=1200)
+    release = threading.Event()
+
+    def encode(_source: Path, dest: Path, *_args: object) -> bool:
+        dest.write_bytes(bytes(2352 * 300))
+        return True
+
+    with (
+        patch.object(cd, "_blank_writer"),
+        patch.object(cd, "_raw_writer", return_value=raw),
+        patch.object(cd, "encode_cd_track", encode),
+        patch.object(cd, "_raw_image", return_value=cd.RawImage(image, (0, 450), 1200)),
+        patch("win32com.client.connect.SimpleConnection") as connection,
+        patch("app.ui.dialogs.show_info") as info,
+        patch.object(studio, "_cached_duration", return_value=4.0),
+    ):
+
+        def write(_stream: object) -> None:
+            sink = connection.call_args.args[1]
+            sink.Update(raw, _event(599))
+            assert release.wait(15)
+
+        raw.WriteMedia.side_effect = write
+        studio.btn_export.invoke()
+        deadline = time.monotonic() + 10
+        try:
+            while studio.prog_export["value"] != 74 and time.monotonic() < deadline:
+                studio.root.update()
+                time.sleep(0.01)
+            assert studio.prog_export["value"] == 74
+            assert studio.cd_hint.cget("text") == "Burning song 2 of 2"
+            assert studio.export_ctrl.writing_cd
+            info.assert_not_called()
+        finally:
+            release.set()
+        while not info.called and time.monotonic() < deadline:
+            studio.root.update()
+            time.sleep(0.01)
+        assert info.called
