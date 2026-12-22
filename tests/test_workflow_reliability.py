@@ -11,6 +11,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from app import platform_utils
 from app.config import ERROR_LOG_PATH, MUSIC_DIR, PLAYLISTS_PATH, SETTINGS_PATH
 from app.controllers.library_controller import ImportResult, LibraryController
@@ -116,8 +118,17 @@ def _tcl_startup_failing(times: int, message: str) -> tuple[Callable[..., object
     return _create, calls
 
 
-def test_window_startup_is_retried_when_tcl_cannot_find_its_library() -> None:
-    create, calls = _tcl_startup_failing(1, INIT_TCL_ERROR)
+@pytest.mark.parametrize(
+    "error",
+    [
+        INIT_TCL_ERROR,
+        "Can't find a usable tk.tcl in the following directories: C:/tcl/tk8.6",
+        'couldn\'t read file "C:/tcl/tk8.6/ttk/spinbox.tcl": no such file or directory',
+        'invalid command name "tcl_findLibrary"',
+    ],
+)
+def test_window_startup_is_retried_when_tcl_cannot_read_its_library(error: str) -> None:
+    create, calls = _tcl_startup_failing(1, error)
 
     with patch.object(tk._tkinter, "create", side_effect=create), patch("time.sleep"):  # type: ignore[attr-defined]
         root = tk.Tk()
