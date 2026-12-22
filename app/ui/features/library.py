@@ -812,6 +812,22 @@ class LibraryMixin(AppBase):
                 details="\n".join(f"{name}: {err}" for name, err in failed),
             )
 
+    def _songs_not_recycled(self, names: tuple[str, ...]) -> None:
+        """Say why deleted songs are in the Library again: the Recycle Bin did not take them."""
+        self.refresh_library(preserve_view=True)
+        one = len(names) == 1
+        listed = "\n".join(f"• {name}" for name in names[:8])
+        more = f"\n... and {len(names) - 8} more." if len(names) > 8 else ""
+        self.set_status(f"{len(names)} song(s) could not be deleted and are back in your Library.", icon="⚠️")
+        dialogs.show_warning(
+            self.root,
+            "Song Not Deleted" if one else "Songs Not Deleted",
+            f"Windows could not move {'this song' if one else 'these songs'} to the Recycle Bin, so "
+            f"{'it is' if one else 'they are'} back in your Library:\n\n{listed}{more}\n\n"
+            f"• Close any other program that is using {'it' if one else 'them'}.\n"
+            f"• Then delete {'it' if one else 'them'} again.",
+        )
+
     def _undo_delete_file(self) -> None:
         """Undo button after a delete: bring the song(s) back and say so (or offer to try again)."""
         result = self.library_ctrl.undo_delete(self.playlists)

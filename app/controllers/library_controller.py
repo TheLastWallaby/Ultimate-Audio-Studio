@@ -158,11 +158,19 @@ def _trash_staged_file(staging_path: str | Path, orig_path: str | Path | None) -
 PendingDelete = tuple[str, str, str, list[tuple[str, list[int]]]]
 
 
-def _trash_pending(pending: Sequence[PendingDelete]) -> None:
-    """Send staged deletes (and the trim backups staged with them) to the Recycle Bin."""
-    for orig_path, staging_path, _name, _playlists in pending:
+def _trash_pending(pending: Sequence[PendingDelete]) -> tuple[str, ...]:
+    """Send staged deletes (and the trim backups staged with them) to the Recycle Bin.
+
+    Returns the songs that Windows would not recycle and that are therefore back in the Library.
+    """
+    kept: list[str] = []
+    for orig_path, staging_path, name, _playlists in pending:
+        song = Path(orig_path)
+        name_taken = song.exists()  # by a newer song: that one is not the deleted song coming back
         _trash_staged_file(original_backup_path(staging_path), original_backup_path(orig_path))
-        _trash_staged_file(staging_path, orig_path)
+        if not _trash_staged_file(staging_path, orig_path) and not name_taken and song.exists():
+            kept.append(name)
+    return tuple(kept)
 
 
 def _replace_song(src: Path, dest: Path) -> None:
@@ -208,6 +216,9 @@ class LibraryController:
     def __init__(self, app: object) -> None:
         self.app = app
         self._pending_deletes: list[PendingDelete] = []
+        # Called (on a worker thread) with the names of deleted songs that are back in the Library
+        # because the Recycle Bin did not take them.
+        self.on_not_recycled: Callable[[tuple[str, ...]], None] | None = None
 
     def scan_files(self, folder: str | Path) -> list[str]:
         """The audio file names in ``folder``, sorted; empty when the folder cannot be read.
@@ -428,14 +439,20 @@ class LibraryController:
 
         ``background`` does the moving on a worker, for calls from the window's thread: the Recycle
         Bin can take seconds for a big file or a slow drive. Without it (closing, restarting) the
-        files are in the Recycle Bin when this returns.
+        files are in the Recycle Bin when this returns. ``on_not_recycled`` hears of the songs that
+        could not be moved there.
         """
         pending, self._pending_deletes = self._pending_deletes, []
         if not pending:
             return
-        if background and task_mgr.submit_task(_trash_pending, pending) is not None:
-            return
-        _trash_pending(pending)
+
+        def _recycle() -> None:
+            kept = _trash_pending(pending)
+            if kept and self.on_not_recycled is not None:
+                self.on_not_recycled(kept)
+
+        if not background or task_mgr.submit_task(_recycle) is None:
+            _recycle()
 
     @staticmethod
     def recover_stranded_deletes(folder: str | Path | None) -> int:

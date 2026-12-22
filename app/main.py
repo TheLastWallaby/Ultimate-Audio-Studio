@@ -222,6 +222,7 @@ class UltimateAudioStudio(
         self.loop_clip = tk.BooleanVar(value=False)
         self._start_worker_threads()
         self.library_ctrl = LibraryController(self)
+        self.library_ctrl.on_not_recycled = lambda names: self._safe_after(0, self._songs_not_recycled, names)
         self.playback_ctrl = PlaybackController(self, self.audio_engine)
         self.playlist_ctrl = PlaylistController(self)
         self.export_ctrl = ExportController(self)
