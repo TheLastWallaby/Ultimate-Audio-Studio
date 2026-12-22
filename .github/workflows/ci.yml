@@ -78,6 +78,9 @@ jobs:
     name: Build Windows executable
     needs: [quality, test]
     runs-on: windows-latest
+    env:
+      # Keep the same as in release.yml.
+      FFMPEG_VERSION: '9.1.0'
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -95,14 +98,23 @@ jobs:
 
       - name: Install FFmpeg
         run: |
-          choco install ffmpeg --no-progress
+          choco install ffmpeg --version=$env:FFMPEG_VERSION --no-progress
           $realFfmpeg = (Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\ffmpeg" -Filter "ffmpeg.exe" -Recurse | Where-Object { $_.Length -gt 10MB } | Select-Object -First 1).FullName
           $realFfprobe = (Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\ffmpeg" -Filter "ffprobe.exe" -Recurse | Where-Object { $_.Length -gt 10MB } | Select-Object -First 1).FullName
+          if ($LASTEXITCODE -ne 0) { throw "FFmpeg $env:FFMPEG_VERSION could not be installed." }
           if (-not $realFfmpeg -or -not $realFfprobe) {
             throw "Failed to locate genuine FFmpeg/FFprobe binaries in Chocolatey lib."
           }
           Copy-Item $realFfmpeg .\ffmpeg.exe -Force
           Copy-Item $realFfprobe .\ffprobe.exe -Force
+
+      - name: Run the tests that need FFmpeg
+        # The runner has no FFmpeg, so the test job above skips them. Here they run with the version
+        # that is shipped.
+        run: |
+          python -m pip install -r requirements.txt pytest
+          $files = Get-ChildItem tests -Filter "test_*.py" | Where-Object { Select-String -Path $_.FullName -Pattern "needs_ffmpeg" -Quiet }
+          python -m pytest -q $files.FullName
 
       - name: Build Standalone Executable
         run: .\build_exe.ps1
