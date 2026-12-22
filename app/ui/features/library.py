@@ -85,6 +85,8 @@ def read_song_row(path: str) -> SongRow:
     if row is not None:
         return row
     details = read_track_metadata(path)
+    if not details.opened:
+        return _placeholder_row(path)  # not stored, so the song is read again the next time
     cache_mgr.set_metadata(path, details)
     return _row_from_details(path, details.to_dict())
 
@@ -441,22 +443,26 @@ class LibraryMixin(AppBase):
             self.apply_library_filter()
 
     def _cached_duration(self, path: str | None, probe: bool = True) -> float:
-        """Track duration from cache; with probe=False never touches the file (safe for list redraws)."""
+        """Track duration from cache; with probe=False never touches the file (safe for list redraws).
+
+        A stored length of 0 means that measuring it failed, so it is measured again.
+        """
         if not path:
             return 0.0
         if not probe:
             row = self._known_rows().get(path)
             return row.seconds if row else 0.0
         dur = cache_mgr.get_duration(path)
-        if dur is not None:
-            return float(dur)
+        if dur:
+            return dur
         dur = read_track_metadata(path).duration
-        cache_mgr.set_duration(path, dur)
-        return float(dur)
+        if dur > 0:
+            cache_mgr.set_duration(path, dur)
+        return dur
 
     def _cached_metadata(self, path: str | None, probe: bool = True) -> Mapping[str, Any]:
         """Track tags from cache; with probe=False returns blanks instead of reading the file."""
-        if not path or not os.path.exists(path):
+        if not path or not Path(path).exists():
             return {"title": "", "artist": "", "duration": 0.0}
         cached_meta = cache_mgr.get_metadata(path)
         if cached_meta is not None:
@@ -464,8 +470,9 @@ class LibraryMixin(AppBase):
         if not probe:
             return {"title": "", "artist": "", "duration": 0.0}
         data = read_track_metadata(path)
-        cache_mgr.set_metadata(path, data)
-        return data.to_dict() if hasattr(data, "to_dict") else dict(data)
+        if data.opened:
+            cache_mgr.set_metadata(path, data)
+        return data.to_dict()
 
     def change_folder(self) -> None:
         """Let the user pick the Library folder; this is the only way a saved choice is replaced."""
