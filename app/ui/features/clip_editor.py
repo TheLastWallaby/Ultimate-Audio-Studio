@@ -361,6 +361,8 @@ class ClipEditorMixin(AppBase):
 
         self.stop_audio()
         self._release_audio_file()
+        if is_self_overwrite:
+            self._stop_waveform_analysis()  # Windows does not replace a file that is still being read
 
         soften = bool(self.soften_clip.get())
         gain_db = float(self.scale_gain.get())
@@ -417,6 +419,8 @@ class ClipEditorMixin(AppBase):
     def _save_error(self, err: str) -> None:
         """Say why the clip could not be saved; the song it was cut from is as it was."""
         self._saving_clip = False
+        if self._replacing_song is not None:
+            self._read_waveform_again(self._replacing_song)
         self._replacing_song = None
         self.btn_save_clip.config(text="💾 Save Clip", state=tk.NORMAL)
         self.set_busy(False, "Could not save clip.")
@@ -455,6 +459,7 @@ class ClipEditorMixin(AppBase):
             return
         self.stop_audio(user=True)
         self._release_audio_file()
+        self._stop_waveform_analysis()  # Windows does not replace a file that is still being read
         self._restoring_original = True
         self._replacing_song = path
         self.btn_restore_original.config(state=tk.DISABLED)
@@ -480,6 +485,7 @@ class ClipEditorMixin(AppBase):
         self.btn_restore_original.config(state=tk.NORMAL)
         self.set_busy(False)
         if err is not None:
+            self._read_waveform_again(path)
             self.set_status("The original song could not be restored.", icon="⚠️")
             show_friendly_error(self.root, err, "generic")
             return
