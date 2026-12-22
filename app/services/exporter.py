@@ -35,6 +35,13 @@ _LOUDNORM_BASE = f"loudnorm=I={LOUDNORM_I:g}:TP={LOUDNORM_TP:g}:LRA={LOUDNORM_LR
 _LOUDNORM_KEYS = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
 # Tracks already within this many LU of the target (and with safe peaks) are copied, not re-encoded.
 _ALREADY_LEVEL_TOLERANCE_LU = 1.0
+# How far short peaks (a drum hit) may be pressed down to make room for a louder song. More than this
+# is heard as a dull, squashed sound, so such a song is made less loud than the others instead.
+_MAX_PEAK_REDUCTION_DB = 6.0
+# The limiter works on samples; the real peak between two of them, and after MP3 coding, is higher.
+_LIMITER_CEILING_DB = -2.0
+# From this difference on, a song is heard as quieter than the others.
+_HEARD_AS_QUIETER_LU = 3.0
 # Encoding a long track with loudnorm can take minutes on slow PCs.
 _ENCODE_TIMEOUT_SEC = 900
 
@@ -45,6 +52,9 @@ _MIN_FREE_BYTES = 1024 * 1024
 
 # Why an export stopped before the end: its drive was removed, or it is full ("" when it did not stop).
 DriveProblem = Literal["", "removed", "full"]
+# How loud an exported track is: as asked for, at its original volume because levelling failed, or
+# levelled but still below the others.
+Volume = Literal["asked", "original", "quieter"]
 # What FFmpeg prints when the disk it writes to fills up.
 _NO_SPACE_RE = re.compile(r"no space left on device", re.IGNORECASE)
 
@@ -65,6 +75,7 @@ class ExportReport:
     issues: tuple[str, ...] = ()
     playlist_file: str = ""
     cd_note: str = ""
+    quieter: tuple[str, ...] = ()  # levelled as far as they go without harm, still below the others
 
 
 ReportFn = Callable[[ExportReport], None]
@@ -105,15 +116,34 @@ def measure_loudnorm(filepath: str, cancel_event: CancelToken | None = None) -> 
     return stats
 
 
+def _leveling_gain(stats: dict[str, str]) -> float:
+    """Decibels that bring a measured song to the target loudness, as far as its peaks allow."""
+    peak_room = LOUDNORM_TP - float(stats["input_tp"])
+    return min(LOUDNORM_I - float(stats["input_i"]), peak_room + _MAX_PEAK_REDUCTION_DB)
+
+
 def loudnorm_filter(stats: dict[str, str] | None) -> str:
-    """Build the loudnorm filter: linear two-pass when measurements exist, else dynamic single-pass."""
+    """Build the filter that levels a song: one fixed gain for a measured song, else loudnorm.
+
+    loudnorm changes the volume all the time in a song whose peaks leave no room for the full gain,
+    which flattens the soft and loud parts of the music. A fixed gain keeps them; a limiter holds
+    only the few peaks that would distort.
+    """
     if not stats:
         return _LOUDNORM_BASE
-    return (
-        f"{_LOUDNORM_BASE}:measured_I={stats['input_i']}:measured_TP={stats['input_tp']}"
-        f":measured_LRA={stats['input_lra']}:measured_thresh={stats['input_thresh']}"
-        f":offset={stats['target_offset']}:linear=true:print_format=none"
-    )
+    gain = _leveling_gain(stats)
+    volume = f"volume={gain:.2f}dB"
+    if float(stats["input_tp"]) + gain <= LOUDNORM_TP:
+        return volume
+    ceiling = 10 ** (_LIMITER_CEILING_DB / 20)
+    return f"{volume},alimiter=limit={ceiling:.3f}:attack=5:release=50:level=false"
+
+
+def stays_quieter(stats: dict[str, str] | None) -> bool:
+    """True when a levelled song is still clearly quieter than the others, because of its peaks."""
+    if not stats:
+        return False
+    return LOUDNORM_I - float(stats["input_i"]) - _leveling_gain(stats) >= _HEARD_AS_QUIETER_LU
 
 
 def is_already_level(stats: dict[str, str] | None) -> bool:
@@ -228,7 +258,7 @@ class _Track:
     file: Path
     title: str
     duration: float
-    levelled: bool
+    volume: Volume
 
 
 def _write_m3u(folder: Path, stage: Path, playlist: str, tracks: Sequence[_Track]) -> list[Path]:
@@ -277,23 +307,25 @@ def encode_cd_track(
     return None
 
 
-def _prepare_track(job: _Job, source: Path, dest: Path) -> bool:
-    """Return False only for a successful fallback at the original volume."""
+def _prepare_track(job: _Job, source: Path, dest: Path) -> Volume:
+    """Copy or convert ``source`` to ``dest``; returns how loud it is compared with what was asked."""
     level = job.normalize
     stats = measure_loudnorm(str(source), cancel_event=job.token) if level else None
     if job.stopping():
         raise InterruptedError
+    levelled: Volume = "quieter" if stays_quieter(stats) else "asked"
+    fallback: Volume = "original" if level else "asked"
     if job.playlist is None:
         result = encode_cd_track(source, dest, level, stats, job.token)
-        if result is not None:
-            return result
-        raise _NotConvertible(source.name)
+        if result is None:
+            raise _NotConvertible(source.name)
+        return levelled if result else fallback
     mp3 = source.suffix.lower() == ".mp3"
     if mp3 and (not level or is_already_level(stats)):
         copy_file_atomic(source, dest)
-        return True
+        return "asked"
     if _encode_mp3(source, dest, stats, level, job.token):
-        return True
+        return levelled
     if job.stopping():
         raise InterruptedError
     if _drive_problem(job.folder):
@@ -302,7 +334,7 @@ def _prepare_track(job: _Job, source: Path, dest: Path) -> bool:
         copy_file_atomic(source, dest)
     elif not _ffmpeg_to(["-y", "-i", str(source), *mp3_audio_only_args(resample_44k=True)], dest, "mp3", job.token):
         raise _NotConvertible(source.name)
-    return not level
+    return fallback
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,29 +342,33 @@ class _Batch:
     tracks: tuple[_Track, ...]
     skipped: tuple[str, ...]
     unlevelled: tuple[str, ...]
+    quieter: tuple[str, ...]
     stopped: DriveProblem
 
 
 def _stage_track(job: _Job, stage: Path, path: str, number: str) -> _Track:
+    """Prepare one song in the private folder ``stage``, under the name it will have in the export."""
     source = Path(path)
     stem = sanitize_filename(source.stem)
     suffix = ".wav" if job.playlist is None else ".mp3"
     dest = stage / unused_path(job.folder / f"{number} - {stem}{suffix}").name
-    levelled = _prepare_track(job, source, dest)
+    volume = _prepare_track(job, source, dest)
     if job.stopping():
         raise InterruptedError
     duration = job.duration(path) if job.duration else 0.0
-    return _Track(dest, stem, duration, levelled)
+    return _Track(dest, stem, duration, volume)
 
 
 def _collect_tracks(
     job: _Job, stage: Path, files: Sequence[str], progress: ProgressFn | None, status: StatusFn | None
 ) -> _Batch:
+    """Prepare every song in playlist order, until Stop is pressed or the drive gives out."""
     total = len(files)
     width = track_number_width(total)
     tracks: list[_Track] = []
     skipped: list[str] = []
     unlevelled: list[str] = []
+    quieter: list[str] = []
     stopped: DriveProblem = ""
     for index, path in enumerate(files, 1):
         if job.stopping():
@@ -354,8 +390,10 @@ def _collect_tracks(
                 continue
             track = _stage_track(job, stage, path, f"{index:0{width}d}")
             tracks.append(track)
-            if not track.levelled:
+            if track.volume == "original":
                 unlevelled.append(source.name)
+            elif track.volume == "quieter":
+                quieter.append(source.name)
         except (OSError, _NotConvertible, ValueError) as err:
             if job.stopping():
                 break
@@ -364,12 +402,13 @@ def _collect_tracks(
             if stopped:
                 break
             skipped.append(f"{source.stem if job.playlist is None else source.name} ({_skip_reason(err)})")
-    return _Batch(tuple(tracks), tuple(skipped), tuple(unlevelled), stopped)
+    return _Batch(tuple(tracks), tuple(skipped), tuple(unlevelled), tuple(quieter), stopped)
 
 
 def _stage_export(
     job: _Job, stage: Path, files: Sequence[str], progress: ProgressFn | None, status: StatusFn | None
 ) -> ExportReport:
+    """Prepare the songs and playlist files in ``stage``, then publish them in one go."""
     batch = _collect_tracks(job, stage, files, progress, status)
     total = len(files)
     tracks = batch.tracks
@@ -401,7 +440,16 @@ def _stage_export(
     if status:
         status("Checking and saving the exported files...")
     issues = publish_export(job.folder, output, job.replace, job.stopping, files)
-    return ExportReport(total, len(tracks), batch.skipped, batch.unlevelled, stopped, tuple(issues), playlist_file)
+    return ExportReport(
+        total,
+        len(tracks),
+        batch.skipped,
+        batch.unlevelled,
+        stopped,
+        tuple(issues),
+        playlist_file,
+        quieter=batch.quieter,
+    )
 
 
 def _run_export(

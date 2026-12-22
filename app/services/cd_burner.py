@@ -17,7 +17,7 @@ from win32com.storagecon import STGM_READ, STGM_SHARE_DENY_WRITE
 from app.core.process_utils import CancelToken
 from app.services.cd_progress import BurnProgress, RawImage
 from app.services.cd_text import LEAD_IN, LEAD_OUT, PREGAP, RAW_BYTES, DiscText, disc_text, write_image
-from app.services.exporter import ExportReport, ProgressFn, StatusFn, encode_cd_track, measure_loudnorm
+from app.services.exporter import ExportReport, ProgressFn, StatusFn, encode_cd_track, measure_loudnorm, stays_quieter
 
 logger = logging.getLogger(__name__)
 SECTOR_BYTES = 2352
@@ -235,6 +235,7 @@ def burn_cd(
         writer = _blank_writer()
         tracks: list[Path] = []
         originals: list[str] = []
+        quieter: list[str] = []
         sectors = 150 * (len(files) - 1)
         with tempfile.TemporaryDirectory(prefix="uas_cd_", ignore_cleanup_errors=True) as folder:
             for index, name in enumerate(files, 1):
@@ -254,6 +255,8 @@ def burn_cd(
                     )
                 if not result:
                     originals.append(Path(name).name)
+                elif stays_quieter(stats):
+                    quieter.append(Path(name).name)
                 sectors += _pad_track(path)
                 if sectors > 80 * 60 * 75:
                     raise BurnError(TOO_LONG)
@@ -261,7 +264,7 @@ def burn_cd(
                 progress(50 * index / len(files))
             note = _record_disc(writer, tracks, sectors, files, playlist, token, begin, progress, status)
         progress(100)
-        return ExportReport(len(files), len(tracks), not_leveled=tuple(originals), cd_note=note)
+        return ExportReport(len(files), len(tracks), not_leveled=tuple(originals), cd_note=note, quieter=tuple(quieter))
     except pythoncom.com_error as err:
         logger.exception("Windows CD recording failed")
         raise BurnError(
