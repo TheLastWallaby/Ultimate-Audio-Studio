@@ -564,6 +564,7 @@ def test_full_drive_is_not_tried_again_after_ffmpeg_fails(tmp_path: Path) -> Non
         patch("app.services.exporter.run_ffmpeg", ffmpeg),
         patch("app.services.exporter.shutil.disk_usage", side_effect=_free_space),
         patch("app.services.exporter.copy_file_atomic") as copy,
+        patch("app.services.exporter.encoders_at_once", return_value=1),  # so that the attempts can be counted
     ):
         exporter.usb_export_worker(str(drive), "Trip", _three_songs(tmp_path), normalize=True, on_success=done.append)
 

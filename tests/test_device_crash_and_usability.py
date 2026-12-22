@@ -489,7 +489,10 @@ def test_cd_export_stops_at_a_full_disk_instead_of_blaming_every_song(tmp_path: 
     cd_folder.mkdir()
     reports: list[exporter.ExportReport] = []
 
-    with patch.object(exporter, "run_ffmpeg", return_value=_NO_SPACE) as ffmpeg:
+    with (
+        patch.object(exporter, "encoders_at_once", return_value=1),  # so that the attempts can be counted
+        patch.object(exporter, "run_ffmpeg", return_value=_NO_SPACE) as ffmpeg,
+    ):
         exporter.cd_export_worker(str(cd_folder), songs, on_success=reports.append)
 
     (report,) = reports

@@ -12,7 +12,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -24,6 +24,7 @@ from app.core.process_utils import CancelToken
 from app.services.export_files import find_previous_export as find_previous_export
 from app.services.export_files import publish_export
 from app.services.ffmpeg_args import mp3_audio_only_args, mp3_output_args
+from app.services.parallel import encoders_at_once, in_order
 
 logger = logging.getLogger(__name__)
 
@@ -242,12 +243,18 @@ def _drive_problem(folder: Path, err: BaseException | None = None) -> DriveProbl
     return "full" if free < _MIN_FREE_BYTES else ""
 
 
+class _Unusable(Exception):
+    """There is no song to export: the file is missing or empty (the message says which)."""
+
+
 class _NotConvertible(Exception):
     """FFmpeg could not turn this song into a playable track, even without levelling or its picture."""
 
 
 def _skip_reason(err: BaseException) -> str:
     """A short plain-language reason for the export report ("disk is full"), never raw error text."""
+    if isinstance(err, _Unusable):
+        return str(err)
     if isinstance(err, _NotConvertible):
         return "could not be converted; the file may be damaged"
     return friendly_error(err, "export").title.lower()
@@ -349,6 +356,14 @@ class _Batch:
 def _stage_track(job: _Job, stage: Path, path: str, number: str) -> _Track:
     """Prepare one song in the private folder ``stage``, under the name it will have in the export."""
     source = Path(path)
+    if job.stopping():
+        raise InterruptedError
+    if _drive_problem(job.folder):
+        raise OSError("Drive unavailable")
+    if not path or not source.is_file():
+        raise _Unusable("file not found")
+    if source.stat().st_size == 0:
+        raise _Unusable("empty file")
     stem = sanitize_filename(source.stem)
     suffix = ".wav" if job.playlist is None else ".mp3"
     dest = stage / unused_path(job.folder / f"{number} - {stem}{suffix}").name
@@ -359,10 +374,18 @@ def _stage_track(job: _Job, stage: Path, path: str, number: str) -> _Track:
     return _Track(dest, stem, duration, volume)
 
 
+def _songs_at_once(job: _Job, files: Sequence[str]) -> int:
+    """How many songs to prepare at the same time: one when they are only copied to the drive."""
+    copied = job.playlist is not None and not job.normalize
+    if copied and all(name.lower().endswith(".mp3") for name in files):
+        return 1  # a USB stick writes one file after another faster than several at once
+    return encoders_at_once()
+
+
 def _collect_tracks(
     job: _Job, stage: Path, files: Sequence[str], progress: ProgressFn | None, status: StatusFn | None
 ) -> _Batch:
-    """Prepare every song in playlist order, until Stop is pressed or the drive gives out."""
+    """Prepare every song, until Stop is pressed or the drive gives out; results are in playlist order."""
     total = len(files)
     width = track_number_width(total)
     tracks: list[_Track] = []
@@ -370,38 +393,43 @@ def _collect_tracks(
     unlevelled: list[str] = []
     quieter: list[str] = []
     stopped: DriveProblem = ""
-    for index, path in enumerate(files, 1):
-        if job.stopping():
-            break
-        stopped = _drive_problem(job.folder)
-        if stopped:
-            break
+
+    def _stage(numbered: tuple[int, str], token: CancelToken) -> _Track:
+        index, path = numbered
+        return _stage_track(replace(job, token=token), stage, path, f"{index:0{width}d}")
+
+    def _announce(index: int) -> None:
         if progress:
             progress((index - 1) * 100 / total)
-        source = Path(path)
-        if not path or not source.is_file():
-            skipped.append(f"{source.name or f'Track {index}'} (file not found)")
-            continue
         if status:
             status(f"Preparing song {index} of {total}...")
-        try:
-            if source.stat().st_size == 0:
-                skipped.append(f"{source.name} (empty file)")
-                continue
-            track = _stage_track(job, stage, path, f"{index:0{width}d}")
-            tracks.append(track)
-            if track.volume == "original":
-                unlevelled.append(source.name)
-            elif track.volume == "quieter":
-                quieter.append(source.name)
-        except (OSError, _NotConvertible, ValueError) as err:
+
+    songs = list(enumerate(files, 1))
+    if songs and not job.stopping():
+        _announce(1)
+    with contextlib.closing(in_order(_stage, songs, _songs_at_once(job, files), job.stopping)) as results:
+        for (index, path), result in zip(songs, results, strict=False):
             if job.stopping():
                 break
-            logger.warning("Export of %s failed: %s", source.name, err)
-            stopped = _drive_problem(job.folder, err)
-            if stopped:
-                break
-            skipped.append(f"{source.stem if job.playlist is None else source.name} ({_skip_reason(err)})")
+            source = Path(path)
+            try:
+                track = result.result()
+            except (OSError, _Unusable, _NotConvertible, ValueError) as err:
+                stopped = _drive_problem(job.folder, err)
+                if stopped:
+                    break
+                logger.warning("Export of %s failed: %s", source.name, err)
+                name = source.name or f"Track {index}"
+                shown = source.stem if job.playlist is None and not isinstance(err, _Unusable) else name
+                skipped.append(f"{shown} ({_skip_reason(err)})")
+            else:
+                tracks.append(track)
+                if track.volume == "original":
+                    unlevelled.append(source.name)
+                elif track.volume == "quieter":
+                    quieter.append(source.name)
+            if index < total:
+                _announce(index + 1)
     return _Batch(tuple(tracks), tuple(skipped), tuple(unlevelled), tuple(quieter), stopped)
 
 
