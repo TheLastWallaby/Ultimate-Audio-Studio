@@ -110,10 +110,10 @@ jobs:
 
       - name: Run the tests that need FFmpeg
         # The runner has no FFmpeg, so the test job above skips them. Here they run with the version
-        # that is shipped.
+        # that is shipped. They are found by the reason they give for being skipped.
         run: |
           python -m pip install -r requirements.txt pytest
-          $files = Get-ChildItem tests -Filter "test_*.py" | Where-Object { Select-String -Path $_.FullName -Pattern "needs_ffmpeg" -Quiet }
+          $files = Get-ChildItem tests -Filter "test_*.py" | Where-Object { Select-String -Path $_.FullName -Pattern "needs a working ffmpeg" -Quiet }
           python -m pytest -q $files.FullName
 
       - name: Build Standalone Executable
