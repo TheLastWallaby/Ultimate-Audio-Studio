@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -115,6 +115,11 @@ def test_a_library_that_cannot_be_made_is_reported(tmp_path: Path) -> None:
     assert len(errors) == 1
 
 
+def _warnings(dialog: MagicMock) -> dict[str, str]:
+    """Title and text of every warning shown."""
+    return {call.args[1]: call.args[2] for call in dialog.call_args_list}
+
+
 @pytest.mark.parametrize(
     ("error", "reason", "step"),
     [(NO_DNS, "internet connection was lost", "connected to the internet"), (FULL, "disk is full", "Recycle Bin")],
@@ -142,12 +147,12 @@ def test_the_window_explains_it_and_keeps_the_link(
     ):
         studio._start_playlist_download(link, probed)
         deadline = time.monotonic() + 5
-        while not warning.called and time.monotonic() < deadline:
+        # By title: on a PC without FFmpeg the window adds a warning of its own.
+        while "Playlist Download Stopped" not in (shown := _warnings(warning)) and time.monotonic() < deadline:
             studio.root.update()
             time.sleep(0.01)
 
-    assert warning.call_args.args[1] == "Playlist Download Stopped"
-    text = warning.call_args.args[2]
+    text = shown["Playlist Download Stopped"]
     assert reason in text and step in text
     assert "1 of 5 songs were saved" in text
     assert "1 song(s) were already in your Library" in text
