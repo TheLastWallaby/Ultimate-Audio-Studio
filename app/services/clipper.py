@@ -198,8 +198,8 @@ def _clip_args(
     trimmed = f"asetpts=PTS-STARTPTS,atrim=start={s_time:.3f}:duration={dur:.3f},{audio_filter}"
     args = ["-y", "-i", filepath, "-af", trimmed]
     if cover == "none":
-        return args + mp3_audio_only_args() + retitle
-    return args + mp3_output_args(cover) + retitle
+        return args + mp3_audio_only_args(filepath) + retitle
+    return args + mp3_output_args(filepath, cover) + retitle
 
 
 def _has_content(path: Path) -> bool:
