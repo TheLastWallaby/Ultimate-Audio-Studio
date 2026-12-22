@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import AUDIO_EXTS, log_error
-from app.core.file_utils import copy_file_atomic, replace_with_retry, unused_path
+from app.core.file_utils import copy_file_atomic, remove_work_file, replace_with_retry, unused_path
 from app.core.task_manager import task_mgr
 from app.services.clipper import discard_orphan_backup, find_orphan_backups, original_backup_path
 
@@ -119,7 +119,7 @@ def remove_stale_work_files(folder: Path) -> int:
             ):
                 logger.info("Put %s back in the Library after an interrupted save", match.group("song"))
             else:
-                entry.unlink()
+                remove_work_file(entry)  # earlier versions left read-only copies of songs from a CD
             handled += 1
         except OSError as err:
             logger.warning("Could not tidy the leftover file %s: %s", entry.name, err)
