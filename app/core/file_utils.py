@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -34,25 +35,42 @@ def fsync_file(path: str | Path) -> None:
         os.fsync(f.fileno())
 
 
+def make_writable(path: str | Path) -> None:
+    """Clear the read-only mark of a file this app made; raises OSError.
+
+    Windows will not open such a file for writing, rename another over it, or delete it.
+    """
+    path = Path(path)
+    path.chmod(path.stat().st_mode | stat.S_IWRITE)
+
+
+def remove_work_file(path: str | Path) -> None:
+    """Delete one of this app's own temporary files, even a read-only one; raises OSError."""
+    make_writable(path)
+    Path(path).unlink()
+
+
 def copy_file_atomic(src: str | Path, dest: str | Path) -> None:
     """Copy ``src`` to ``dest`` so that ``dest`` ends up either complete or exactly as it was.
 
     The copy is written next to ``dest`` under a temporary name, checked against the size of the
     source, written through to the disk, and only then renamed into place. A source that disappears
     halfway (an unplugged drive, a full disk) or a power cut therefore never leaves a cut-off file
-    under the real name. Raises OSError.
+    under the real name. The copy is never read-only, even when the source is (every file on a CD
+    is): the song could otherwise not be renamed, trimmed or replaced later. Raises OSError.
     """
     src, dest = Path(src), Path(dest)
     partial = dest.with_name(f"{dest.name}.{os.getpid()}.partial")
     try:
         shutil.copy2(src, partial)
+        make_writable(partial)
         if partial.stat().st_size != src.stat().st_size:
             raise OSError(f"the copy of {src.name} is incomplete")
         fsync_file(partial)
         replace_with_retry(partial, dest)
     except OSError:
         with contextlib.suppress(OSError):
-            partial.unlink()
+            remove_work_file(partial)
         raise
 
 

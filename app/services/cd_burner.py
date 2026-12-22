@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import shutil
 import tempfile
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -17,7 +19,8 @@ from win32com.storagecon import STGM_READ, STGM_SHARE_DENY_WRITE
 from app.core.process_utils import CancelToken
 from app.services.cd_progress import BurnProgress, RawImage
 from app.services.cd_text import LEAD_IN, LEAD_OUT, PREGAP, RAW_BYTES, DiscText, disc_text, write_image
-from app.services.exporter import ExportReport, ProgressFn, StatusFn, encode_cd_track, measure_loudnorm
+from app.services.exporter import ExportReport, ProgressFn, StatusFn, encode_cd_track, measure_loudnorm, stays_quieter
+from app.services.parallel import encoders_at_once, in_order
 
 logger = logging.getLogger(__name__)
 SECTOR_BYTES = 2352
@@ -215,6 +218,31 @@ def _record(
         streams.clear()
 
 
+@dataclass(slots=True, frozen=True)
+class _Prepared:
+    """A song converted to raw CD audio."""
+
+    path: Path
+    sectors: int
+    levelled: bool
+    quieter: bool
+
+
+def _prepare(song: Path, path: Path, normalize: bool, token: CancelToken) -> _Prepared:
+    """Convert one song to raw CD audio at ``path``; raises BurnError when that is not possible."""
+    if token.is_set():
+        raise InterruptedError
+    stats = measure_loudnorm(str(song), cancel_event=token) if normalize else None
+    if token.is_set():
+        raise InterruptedError
+    levelled = encode_cd_track(song, path, normalize, stats, token)
+    if token.is_set():
+        raise InterruptedError
+    if levelled is None:
+        raise BurnError(f"Couldn’t prepare {song.name}. Check that it plays or remove it and try again.")
+    return _Prepared(path, _pad_track(path), levelled, levelled and stays_quieter(stats))
+
+
 def burn_cd(
     files: Sequence[str],
     normalize: bool,
@@ -235,33 +263,36 @@ def burn_cd(
         writer = _blank_writer()
         tracks: list[Path] = []
         originals: list[str] = []
+        quieter: list[str] = []
         sectors = 150 * (len(files) - 1)
         with tempfile.TemporaryDirectory(prefix="uas_cd_", ignore_cleanup_errors=True) as folder:
-            for index, name in enumerate(files, 1):
-                if token.is_set():
-                    raise InterruptedError
-                status(f"Preparing song {index} of {len(files)}")
-                path = Path(folder) / f"{index}.pcm"
-                stats = measure_loudnorm(name, cancel_event=token) if normalize else None
-                if token.is_set():
-                    raise InterruptedError
-                result = encode_cd_track(Path(name), path, normalize, stats, token)
-                if token.is_set():
-                    raise InterruptedError
-                if result is None:
-                    raise BurnError(
-                        f"Couldn’t prepare {Path(name).name}. Check that it plays or remove it and try again."
-                    )
-                if not result:
-                    originals.append(Path(name).name)
-                sectors += _pad_track(path)
-                if sectors > 80 * 60 * 75:
-                    raise BurnError(TOO_LONG)
-                tracks.append(path)
-                progress(50 * index / len(files))
+
+            def _convert(numbered: tuple[int, str], halt: CancelToken) -> _Prepared:
+                index, name = numbered
+                return _prepare(Path(name), Path(folder) / f"{index}.pcm", normalize, halt)
+
+            songs = list(enumerate(files, 1))
+            status(f"Preparing song 1 of {len(files)}")
+            # Only the conversion runs on other threads: the recorder belongs to this one (COM).
+            with contextlib.closing(in_order(_convert, songs, encoders_at_once(), token.is_set)) as results:
+                for (index, name), result in zip(songs, results, strict=False):
+                    if token.is_set():
+                        raise InterruptedError
+                    track = result.result()
+                    if not track.levelled:
+                        originals.append(Path(name).name)
+                    elif track.quieter:
+                        quieter.append(Path(name).name)
+                    sectors += track.sectors
+                    if sectors > 80 * 60 * 75:
+                        raise BurnError(TOO_LONG)
+                    tracks.append(track.path)
+                    progress(50 * index / len(files))
+                    if index < len(files):
+                        status(f"Preparing song {index + 1} of {len(files)}")
             note = _record_disc(writer, tracks, sectors, files, playlist, token, begin, progress, status)
         progress(100)
-        return ExportReport(len(files), len(tracks), not_leveled=tuple(originals), cd_note=note)
+        return ExportReport(len(files), len(tracks), not_leveled=tuple(originals), cd_note=note, quieter=tuple(quieter))
     except pythoncom.com_error as err:
         logger.exception("Windows CD recording failed")
         raise BurnError(

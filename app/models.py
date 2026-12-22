@@ -35,6 +35,7 @@ class TrackMetadata:
     title: str = ""
     artist: str = ""
     duration: float = 0.0
+    opened: bool = True  # False when the file could not be opened: the blanks then say nothing about the song
 
     def __getitem__(self, item: str) -> Any:
         if not isinstance(item, str) or not hasattr(self, item):

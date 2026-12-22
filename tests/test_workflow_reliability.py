@@ -564,6 +564,7 @@ def test_full_drive_is_not_tried_again_after_ffmpeg_fails(tmp_path: Path) -> Non
         patch("app.services.exporter.run_ffmpeg", ffmpeg),
         patch("app.services.exporter.shutil.disk_usage", side_effect=_free_space),
         patch("app.services.exporter.copy_file_atomic") as copy,
+        patch("app.services.exporter.encoders_at_once", return_value=1),  # so that the attempts can be counted
     ):
         exporter.usb_export_worker(str(drive), "Trip", _three_songs(tmp_path), normalize=True, on_success=done.append)
 
@@ -617,7 +618,10 @@ def test_full_cd_folder_stops_the_cd_export(tmp_path: Path) -> None:
     cd.mkdir()
     done: list[ExportReport] = []
 
-    with patch("app.services.exporter.run_ffmpeg", side_effect=OSError(28, "No space left on device")) as ffmpeg:
+    with (
+        patch("app.services.exporter.encoders_at_once", return_value=1),  # so that the attempts can be counted
+        patch("app.services.exporter.run_ffmpeg", side_effect=OSError(28, "No space left on device")) as ffmpeg,
+    ):
         exporter.cd_export_worker(str(cd), _three_songs(tmp_path), on_success=done.append)
 
     assert done == [ExportReport(total=3, exported=0, stopped="full")]

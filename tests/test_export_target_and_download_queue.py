@@ -40,6 +40,18 @@ def _pump(window: UltimateAudioStudio, until: Callable[[], bool], timeout: float
         time.sleep(0.01)
 
 
+def _saved_playlists(path: Path) -> dict[str, object]:
+    """The playlists on disk; empty while they cannot be read.
+
+    Windows refuses to open a file at the very moment a worker swaps a new version into its place.
+    """
+    try:
+        playlists: dict[str, object] = json.loads(path.read_text(encoding="utf-8"))
+    except PermissionError:
+        return {}
+    return playlists
+
+
 def _song(folder: Path, name: str = "song.mp3", seconds: float = 100.0) -> str:
     """A stand-in song whose length is already known, so no worker has to open the file."""
     folder.mkdir(parents=True, exist_ok=True)
@@ -718,7 +730,7 @@ def test_deleting_a_playlist_offers_undo_and_undo_saves_it_again(studio: Ultimat
 
     studio.btn_undo.invoke()
 
-    _pump(studio, lambda: "Car" in json.loads(saved.read_text(encoding="utf-8")))
+    _pump(studio, lambda: "Car" in _saved_playlists(saved))
     assert [Path(p).name for p in json.loads(saved.read_text(encoding="utf-8"))["Car"]] == ["One.mp3", "Two.mp3"]
     assert studio.active_playlist_name == "Car"
     assert studio.playlist_var.get() == "Car"

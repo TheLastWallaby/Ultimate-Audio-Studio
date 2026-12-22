@@ -212,8 +212,7 @@ class TestTwoPassLoudnorm(unittest.TestCase):
                 exporter.measure_loudnorm(song)
                 run.assert_called_once()  # second call served from cache
             flt = exporter.loudnorm_filter(stats)
-            self.assertIn("measured_I=-23.50", flt)
-            self.assertIn("linear=true", flt)
+            self.assertTrue(flt.startswith("volume=7.50dB,alimiter="))  # -23.5 to -16, peaks held
             self.assertFalse(exporter.is_already_level(stats))
 
     def test_already_level_tracks_are_copied(self) -> None:

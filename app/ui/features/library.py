@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import time
 import tkinter as tk
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -33,6 +32,11 @@ logger = logging.getLogger(__name__)
 LARGE_IMPORT_SONGS = 200
 LARGE_IMPORT_BYTES = 2 * 1024**3
 LIBRARY_WATCH_MS = 12000
+# A delete is tried this many more times, this far apart, while a song is still in use (2 seconds).
+DELETE_ATTEMPTS = 10
+DELETE_RETRY_MS = 200
+# Windows: "used by another process" and "another process has locked a portion of the file".
+_IN_USE_WINERRORS = (32, 33)
 # Up to this many rows whose details are not in memory yet are looked up at once (a few disk checks
 # each, no file is opened). Above it the rows show their file names until the background reader has
 # been through them, so a long list is never drawn at the speed of the disk.
@@ -85,6 +89,8 @@ def read_song_row(path: str) -> SongRow:
     if row is not None:
         return row
     details = read_track_metadata(path)
+    if not details.opened:
+        return _placeholder_row(path)  # not stored, so the song is read again the next time
     cache_mgr.set_metadata(path, details)
     return _row_from_details(path, details.to_dict())
 
@@ -114,6 +120,8 @@ class LibraryMixin(AppBase):
     _unavailable_library_folder: str | None = None
     # True while the Library watcher is reading the folder on a worker (one read at a time).
     _library_scan_running = False
+    # True while a delete waits for a song that is still in use (``_delete_songs``).
+    _deleting_songs = False
     _folder_request = 0
     # True when the Library folder could not be found the last time it was read (its drive was
     # unplugged while the app was open). The empty list then says so, not "Your Library is empty".
@@ -441,22 +449,26 @@ class LibraryMixin(AppBase):
             self.apply_library_filter()
 
     def _cached_duration(self, path: str | None, probe: bool = True) -> float:
-        """Track duration from cache; with probe=False never touches the file (safe for list redraws)."""
+        """Track duration from cache; with probe=False never touches the file (safe for list redraws).
+
+        A stored length of 0 means that measuring it failed, so it is measured again.
+        """
         if not path:
             return 0.0
         if not probe:
             row = self._known_rows().get(path)
             return row.seconds if row else 0.0
         dur = cache_mgr.get_duration(path)
-        if dur is not None:
-            return float(dur)
+        if dur:
+            return dur
         dur = read_track_metadata(path).duration
-        cache_mgr.set_duration(path, dur)
-        return float(dur)
+        if dur > 0:
+            cache_mgr.set_duration(path, dur)
+        return dur
 
     def _cached_metadata(self, path: str | None, probe: bool = True) -> Mapping[str, Any]:
         """Track tags from cache; with probe=False returns blanks instead of reading the file."""
-        if not path or not os.path.exists(path):
+        if not path or not Path(path).exists():
             return {"title": "", "artist": "", "duration": 0.0}
         cached_meta = cache_mgr.get_metadata(path)
         if cached_meta is not None:
@@ -464,8 +476,9 @@ class LibraryMixin(AppBase):
         if not probe:
             return {"title": "", "artist": "", "duration": 0.0}
         data = read_track_metadata(path)
-        cache_mgr.set_metadata(path, data)
-        return data.to_dict() if hasattr(data, "to_dict") else dict(data)
+        if data.opened:
+            cache_mgr.set_metadata(path, data)
+        return data.to_dict()
 
     def change_folder(self) -> None:
         """Let the user pick the Library folder; this is the only way a saved choice is replaced."""
@@ -513,7 +526,6 @@ class LibraryMixin(AppBase):
             # A replaced song keeps its name, so details and pictures remembered for it are now wrong.
             path = self._library_row_path(name)
             cache_mgr.invalidate(path)
-            self.library_ctrl.invalidate_search_index(path)
             self._art_cache.pop(path, None)
         self.refresh_library(preserve_view=True)
         reloaded = next(
@@ -709,7 +721,6 @@ class LibraryMixin(AppBase):
         if _same_song(self._replacing_song, path):
             self._replacing_song = None
         cache_mgr.invalidate(path)
-        self.library_ctrl.invalidate_search_index(path)
         self._known_rows().pop(path, None)
         self._art_cache.pop(path, None)
         self.refresh_library(preserve_view=True)
@@ -728,6 +739,9 @@ class LibraryMixin(AppBase):
 
     def delete_library_file(self) -> None:
         """Move every selected song to the Recycle Bin (one confirmation, one Undo)."""
+        if self._deleting_songs:
+            self.set_status("Still deleting. Try again in a moment.", icon="⏳")
+            return
         sel = [i for i in listbox_selection(self.listbox_lib) if i < len(self.visible_files)]
         if not sel:
             dialogs.show_warning(self.root, "Select a Song", "Please click a song in your Library first.")
@@ -764,26 +778,68 @@ class LibraryMixin(AppBase):
         ):
             return
 
-        # Only the song in the player is held open by it; music from any other song keeps playing.
+        self._delete_songs(paths, recyclable)
+
+    def _delete_songs(self, paths: list[str], recyclable: bool) -> None:
+        """Take the songs out of the Library, trying again for a moment while one is still in use.
+
+        The app itself may be reading a song that was just clicked (its waveform, picture or length,
+        or a conversion to play it). That work is stopped, but Windows frees the file only a moment
+        later, so the delete is not reported as failed before then.
+        """
+        staged: list[str] = []
+        failed: list[tuple[str, OSError]] = []
+        self._deleting_songs = True
+
+        def _try(remaining: list[str], attempt: int) -> None:
+            if self._is_shutting_down:
+                return
+            self._let_go_of(remaining)
+            try:
+                moved, stuck = self.library_ctrl.stage_delete_many(remaining, self.playlists, same_batch=attempt > 0)
+            except OSError as err:
+                self._deleting_songs = False
+                logger.error("Could not delete the selected songs: %s", err)
+                show_friendly_error(self.root, err, "generic")
+                return
+            staged.extend(moved)
+            in_use = [name for name, err in stuck if getattr(err, "winerror", None) in _IN_USE_WINERRORS]
+            if in_use and attempt < DELETE_ATTEMPTS:
+                failed.extend((name, err) for name, err in stuck if name not in in_use)
+                if attempt == 0:
+                    self.hide_undo()  # it belongs to the delete before this one
+                    self.set_status(f"Deleting {len(paths)} song(s)...", icon="⏳")
+                again = [path for path in remaining if Path(path).name in in_use]
+                self._safe_after(DELETE_RETRY_MS, _try, again, attempt + 1)
+                return
+            failed.extend(stuck)
+            self._deleting_songs = False
+            self._songs_deleted(staged, failed, recyclable)
+
+        _try(paths, 0)
+
+    def _let_go_of(self, paths: Sequence[str]) -> None:
+        """Stop everything in the app that keeps one of these songs open.
+
+        Only the song in the player is held open by it; music from any other song keeps playing.
+        """
         if any(_same_song(self.selected_file_path, path) for path in paths):
             self.stop_audio(user=True)
             self.selected_file_path = None
             self.lbl_selected.config(text="No song selected")
             self.lbl_selected_artist.config(text="Click a song on the left to start")
             self._draw_placeholder_cover()
+            self._stop_waveform_analysis()
             self._current_peaks = []
             self._render_waveform(full_redraw=True)
             self._update_restore_original_button()
-            time.sleep(0.05)  # let Windows release the file before it is moved
         if any(_same_song(self._pending_library_song, path) for path in paths):
             self._pending_library_song = None
+        for path in paths:
+            self.audio_engine.stop_converting(path)
 
-        try:
-            staged, failed = self.library_ctrl.stage_delete_many(paths, self.playlists)
-        except OSError as err:
-            logger.error("Could not delete the selected songs: %s", err)
-            show_friendly_error(self.root, err, "generic")
-            return
+    def _songs_deleted(self, staged: list[str], failed: list[tuple[str, OSError]], recyclable: bool) -> None:
+        """Update the lists after a delete, offer Undo, and name the songs that could not be deleted."""
         self._resync_playlist_index()
         self.save_playlists()
         self.refresh_playlist_listbox()
@@ -798,6 +854,8 @@ class LibraryMixin(AppBase):
             )
             self.show_undo(done, callback=self._undo_delete_file)
         if failed:
+            if not staged:
+                self.set_status("No songs were deleted.", icon="⚠️")
             fe = friendly_error(failed[0][1], "generic")
             listed = "\n".join(f"• {name}" for name, _err in failed[:8])
             show_error(
@@ -806,6 +864,22 @@ class LibraryMixin(AppBase):
                 f"These song(s) could not be deleted:\n{listed}\n\n{fe.message}",
                 details="\n".join(f"{name}: {err}" for name, err in failed),
             )
+
+    def _songs_not_recycled(self, names: tuple[str, ...]) -> None:
+        """Say why deleted songs are in the Library again: the Recycle Bin did not take them."""
+        self.refresh_library(preserve_view=True)
+        one = len(names) == 1
+        listed = "\n".join(f"• {name}" for name in names[:8])
+        more = f"\n... and {len(names) - 8} more." if len(names) > 8 else ""
+        self.set_status(f"{len(names)} song(s) could not be deleted and are back in your Library.", icon="⚠️")
+        dialogs.show_warning(
+            self.root,
+            "Song Not Deleted" if one else "Songs Not Deleted",
+            f"Windows could not move {'this song' if one else 'these songs'} to the Recycle Bin, so "
+            f"{'it is' if one else 'they are'} back in your Library:\n\n{listed}{more}\n\n"
+            f"• Close any other program that is using {'it' if one else 'them'}.\n"
+            f"• Then delete {'it' if one else 'them'} again.",
+        )
 
     def _undo_delete_file(self) -> None:
         """Undo button after a delete: bring the song(s) back and say so (or offer to try again)."""

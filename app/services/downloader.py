@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ import yt_dlp
 from yt_dlp.utils import DownloadCancelled
 
 from app.config import BASE_PATH, PREVIEW_CACHE_DIR, YOUTUBE_RE, YT_CACHE_DIR, ffmpeg_path, format_time, log_error
+from app.core.errors import batch_problem
 from app.core.file_utils import copy_file_atomic, unused_path
 from app.core.metadata import read_track_metadata
 from app.models import SearchResult
@@ -510,6 +512,43 @@ def download_audio_worker(
             logger.warning("Could not remove the download folder %s: %s", work_dir, err)
 
 
+@dataclass(slots=True)
+class _TrackResult:
+    """How the download of one playlist track ended; nothing is set when it was stopped."""
+
+    file: str = ""
+    duplicate: str = ""
+    error: str = ""
+
+
+def _download_track(
+    url: str,
+    library_folder: str,
+    cancel_event: threading.Event,
+    on_progress: ProgressCallback,
+    find_duplicates: bool,
+) -> _TrackResult:
+    """Download one track of a playlist and return how it ended."""
+    result = _TrackResult()
+
+    def _saved(name: str) -> None:
+        result.file = name
+
+    def _failed(err: str) -> None:
+        result.error = err or "Unknown error"
+
+    def _duplicate(name: str) -> None:
+        result.duplicate = name
+
+    if find_duplicates:
+        download_audio_worker(
+            url, library_folder, cancel_event, on_progress, _saved, lambda: None, _failed, on_duplicate=_duplicate
+        )
+    else:
+        download_audio_worker(url, library_folder, cancel_event, on_progress, _saved, lambda: None, _failed)
+    return result
+
+
 def download_playlist_worker(
     entries: list[dict[str, Any]],
     library_folder: str,
@@ -522,19 +561,34 @@ def download_playlist_worker(
     on_error: Callable[[str], None] | None = None,
     on_track_failed: Callable[[int, int, str, str], None] | None = None,
     on_track_duplicate: Callable[[int, int, str], None] | None = None,
+    on_batch_stopped: Callable[[list[str], int, str], None] | None = None,
 ) -> None:
     """Sequentially download each track in a playlist with per-track and overall progress reporting.
 
     A track that cannot be downloaded is reported through ``on_track_failed(idx, total, title, error)``
     and the batch continues with the next track. With ``on_track_duplicate``, a track that is already
     in the Library is not added again: ``on_track_duplicate(idx, total, name of the song that is there)``.
+
+    When the internet is gone or the disk is full, every other track would fail as well, each after
+    minutes of retries. The batch then ends with ``on_batch_stopped(files, total, error)`` instead of
+    ``on_batch_complete(files, total)``. A timeout can be the trouble of one video, so it takes two
+    tracks in a row.
     """
-    os.makedirs(library_folder, exist_ok=True)
-    os.makedirs(YT_CACHE_DIR, exist_ok=True)
     total_tracks = len(entries)
     downloaded_files: list[str] = []
+    # A track that perhaps failed for lack of a connection; reported once the next one shows which.
+    unsure: tuple[int, str, str] | None = None
+
+    def _report_unsure() -> None:
+        nonlocal unsure
+        if unsure is not None and on_track_failed:
+            index, title, error = unsure
+            on_track_failed(index, total_tracks, title, error)
+        unsure = None
 
     try:
+        Path(library_folder).mkdir(parents=True, exist_ok=True)
+        Path(YT_CACHE_DIR).mkdir(parents=True, exist_ok=True)
         for idx, entry in enumerate(entries, 1):
             if cancel_event.is_set():
                 if on_cancelled:
@@ -552,50 +606,43 @@ def download_playlist_worker(
             if on_track_start:
                 on_track_start(idx, total_tracks, track_title)
 
-            track_file: list[str | None] = [None]
-            track_error: list[str | None] = [None]
-            track_duplicate: list[str | None] = [None]
-
-            def _prog(pct: float, spd: str, eta: str, _fin: bool, current_idx: int = idx) -> None:
+            def _progress(pct: float, speed: str, eta: str, _finished: bool, current_idx: int = idx) -> None:
                 if on_track_progress:
-                    on_track_progress(current_idx, total_tracks, pct, spd, eta)
+                    on_track_progress(current_idx, total_tracks, pct, speed, eta)
 
-            def _succ(fname: str, tf: list[str | None] = track_file) -> None:
-                tf[0] = fname
-
-            def _canc() -> None:
-                pass
-
-            def _fail(err: str, current_idx: int = idx, te: list[str | None] = track_error) -> None:
-                log_error(f"download_playlist_worker track {current_idx} failed: {err}")
-                te[0] = err
-
-            def _dup(name: str, td: list[str | None] = track_duplicate) -> None:
-                td[0] = name
-
-            if on_track_duplicate:
-                download_audio_worker(url, library_folder, cancel_event, _prog, _succ, _canc, _fail, on_duplicate=_dup)
-            else:
-                download_audio_worker(url, library_folder, cancel_event, _prog, _succ, _canc, _fail)
-
+            result = _download_track(url, library_folder, cancel_event, _progress, on_track_duplicate is not None)
             if cancel_event.is_set():
                 if on_cancelled:
                     on_cancelled()
                 return
 
-            finished_file = track_file[0]
-            if finished_file:
-                downloaded_files.append(finished_file)
-                if on_track_finished:
-                    on_track_finished(idx, total_tracks, finished_file)
-            elif track_duplicate[0] and on_track_duplicate:
-                on_track_duplicate(idx, total_tracks, track_duplicate[0])
-            elif on_track_failed:
-                on_track_failed(idx, total_tracks, track_title, track_error[0] or "Unknown error")
+            if not result.file and not result.duplicate:
+                error = result.error or "Unknown error"
+                logger.warning("Playlist track %d of %d failed: %s", idx, total_tracks, error)
+                problem = batch_problem(error)
+                if problem in ("offline", "full") or (problem and unsure is not None):
+                    if on_batch_stopped:
+                        on_batch_stopped(downloaded_files, total_tracks, error)
+                        return
+                _report_unsure()
+                if problem:
+                    unsure = (idx, track_title, error)
+                elif on_track_failed:
+                    on_track_failed(idx, total_tracks, track_title, error)
+                continue
 
+            _report_unsure()
+            if result.file:
+                downloaded_files.append(result.file)
+                if on_track_finished:
+                    on_track_finished(idx, total_tracks, result.file)
+            elif on_track_duplicate:
+                on_track_duplicate(idx, total_tracks, result.duplicate)
+
+        _report_unsure()
         if on_batch_complete:
             on_batch_complete(downloaded_files, total_tracks)
-    except Exception as e:
-        log_error(f"download_playlist_worker: {e}")
+    except Exception as err:  # last-resort guard: a worker must always report back to the window
+        logger.exception("The playlist download failed")
         if on_error:
-            on_error(str(e))
+            on_error(str(err))

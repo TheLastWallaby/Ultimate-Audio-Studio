@@ -98,7 +98,8 @@ Keep the layering: services and controllers never import Tkinter widgets; UI cod
 
 ### G. Dependencies and Python version
 - The `.exe` is built and tested on Python 3.13. Code must still be valid on 3.10 (`requires-python = ">=3.10"`, Ruff `target-version = "py310"`), so do not use 3.11+ only features such as `typing.Self`, `tomllib`, or `StrEnum`.
-- Before adding a dependency, confirm it exists on PyPI, supports 3.10 to 3.13, and bundles cleanly with PyInstaller. Add it to both `requirements.txt` and `pyproject.toml`.
+- Before adding a dependency, confirm it exists on PyPI, supports 3.10 to 3.13, and bundles cleanly with PyInstaller. Add it to both `requirements.txt` and `pyproject.toml`, and its exact version (and those of the packages it brings along) to `constraints.txt`.
+- `constraints.txt` holds the exact versions a release is built with; `requirements.txt` includes it. yt-dlp, `certifi`, and `deno` are left out on purpose, so that yt-dlp updates can go out by themselves. FFmpeg is pinned as `FFMPEG_VERSION` in `ci.yml` and `release.yml`; keep the two equal.
 - Never invent an API, option, or CLI flag. Check signatures against the installed package or its documentation.
 
 ---
@@ -171,7 +172,7 @@ Run all six before you call a change finished.
   - **Dialogs never block.** Every dialog from `app/ui/dialogs.py` returns its cancel value, and error dialogs are dismissed. Patch the dialog to test another answer, or mark the test `@pytest.mark.real_dialogs`.
   - **A running worker pool.** Closing a window shuts the shared `task_mgr` down; it is restarted before each test.
   - **No real sound device.** `SDL_AUDIODRIVER` is set to SDL's silent `dummy` driver, so the mixer starts at once on any machine. Without it, every window opened on a runner without audio waits 8 s for pygame to give up.
-  - **Window start-up is retried.** `tk.Tk()` tries again when Tcl fails with "Can't find a usable init.tcl", an intermittent error on the Windows CI runners.
+  - **Window start-up is retried.** `tk.Tk()` tries again when Tcl cannot read one of its own library files ("Can't find a usable init.tcl"), an intermittent error on the Windows CI runners and when several test runs share a PC.
 - Use the `studio` fixture for a real, hidden main window. It closes the window afterwards.
 - Background results reach the window through its event loop, so a test must pump it (`root.update()`) until the result arrives.
 

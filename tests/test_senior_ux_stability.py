@@ -203,8 +203,8 @@ class TestUsbExport(unittest.TestCase):
                     [
                         "00_UAS_export.json",
                         "01 - song0.mp3",
-                        "00_Trip (2).m3u",
-                        "00_Trip (2).m3u8",
+                        "00_Trip.m3u",
+                        "00_Trip.m3u8",
                         "my notes.txt",
                         "Holiday Photo.jpg",
                     ]

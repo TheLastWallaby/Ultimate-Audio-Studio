@@ -1,13 +1,19 @@
 """Audio metadata extraction, duration probing, and cover art processing."""
 
+from __future__ import annotations
+
+import logging
 import os
 import re
 import subprocess
+from pathlib import Path
 
 from tinytag import TinyTag
 
 from app.config import CREATE_NO_WINDOW, ffmpeg_path, ffprobe_path
 from app.models import TrackMetadata
+
+logger = logging.getLogger(__name__)
 
 
 def probe_audio_duration(filepath: str) -> float:
@@ -98,6 +104,9 @@ def read_track_metadata(filepath: str, probe_fallback: bool = True) -> TrackMeta
 
     TinyTag only reads the file header (fast). When it cannot tell the duration, ``probe_fallback``
     runs ffprobe/ffmpeg, which can take seconds: pass False on the UI thread and probe on a worker.
+
+    A song that cannot be opened (in use, or its drive is gone) gives blanks with ``opened`` False.
+    Do not store those: the song would keep showing without its title and length once it can be read.
     """
     title = ""
     artist = ""
@@ -107,12 +116,11 @@ def read_track_metadata(filepath: str, probe_fallback: bool = True) -> TrackMeta
         title = (tag.title or "").strip()
         artist = (tag.artist or "").strip()
         duration = float(tag.duration or 0.0)
-    except Exception:
-        pass
+    except OSError as err:
+        logger.warning("%s could not be opened to read its details: %s", Path(filepath).name, err)
+        return TrackMetadata(opened=False)
+    except Exception as err:  # last-resort guard: a damaged file can break the tag reader in any way
+        logger.info("The tags of %s cannot be read: %s", Path(filepath).name, err)
     if duration <= 0 and probe_fallback:
         duration = probe_audio_duration(filepath)
-    return TrackMetadata(
-        title=title,
-        artist=artist,
-        duration=duration,
-    )
+    return TrackMetadata(title=title, artist=artist, duration=duration)

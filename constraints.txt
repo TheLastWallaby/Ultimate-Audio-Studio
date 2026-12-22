@@ -1,0 +1,35 @@
+# The exact library versions the .exe is built with, so that a release contains what was tested and
+# not whatever was published that morning. requirements.txt includes this file.
+#
+# Not listed on purpose: the YouTube downloader, and the two packages it raises the minimum version
+# of itself (certifi, deno). They have to move with it, or its automatic releases would stop.
+#
+# Two of them no longer support Python 3.10, where pip chooses an older version instead.
+#
+# To update: raise the versions here, run all quality gates, and let CI build and self-test the .exe.
+annotated-types==0.8.0
+brotli==1.2.1
+charset-normalizer==3.5.3
+idna==3.22
+mutagen==1.48.1
+pycryptodomex==3.24.2
+pydantic==2.14.4
+pydantic-core==2.50.5
+pydantic-settings==2.16.4; python_version >= "3.11"
+pygame==2.6.1
+python-dotenv==1.2.4
+pywin32==312
+requests==2.34.2
+send2trash==2.2.0
+tinytag==2.3.4
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+urllib3==2.8.1
+websockets==17.4; python_version >= "3.11"
+
+# Packaging tools (requirements-build.txt)
+altgraph==0.17.5
+pefile==2024.8.26
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+pywin32-ctypes==0.2.3

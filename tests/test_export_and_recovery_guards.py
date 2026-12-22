@@ -229,14 +229,14 @@ def test_stop_during_publication_rolls_back_only_new_files(tmp_path: Path) -> No
     previous_export(drive, "01 - Song.mp3", "00_Trip.m3u")
     before = _files(drive)
     stop = threading.Event()
-    publish = export_files._publish
+    publish = export_files._move
 
     def publish_then_stop(source: Path, target: Path) -> None:
         publish(source, target)
         stop.set()
 
     cancelled: list[int] = []
-    with patch.object(export_files, "_publish", publish_then_stop):
+    with patch.object(export_files, "_move", publish_then_stop):
         exporter.usb_export_worker(
             str(drive),
             "Trip",

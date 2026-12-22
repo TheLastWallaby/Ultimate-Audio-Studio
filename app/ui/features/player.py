@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import queue
 import subprocess
 import threading
 import time
@@ -176,27 +177,27 @@ class PlayerMixin(AppBase):
 
         self._art_queue.put((filepath, current_req, int(self.canvas_cover.cget("width"))))
 
-    def _load_waveform(self, filepath: str) -> None:
+    def _stop_waveform_analysis(self) -> None:
+        """Stop reading the last song's waveform; FFmpeg holds that song open while it does."""
         self._waveform_req_id += 1
-        current_req = self._waveform_req_id
-
-        # Eagerly cancel any active FFmpeg extraction
+        self._waveform_loading = False
         if self._active_waveform_proc:
-            try:
+            with contextlib.suppress(OSError):  # it ended by itself a moment ago
                 self._active_waveform_proc.terminate()
-            except Exception:
-                pass
             self._active_waveform_proc = None
         self._active_waveform_cancel.set()
         self._active_waveform_cancel = threading.Event()
 
         # Drain obsolete items from queue
-        while not self._waveform_queue.empty():
-            try:
+        with contextlib.suppress(queue.Empty):
+            while True:
                 self._waveform_queue.get_nowait()
                 self._waveform_queue.task_done()
-            except Exception:
-                break
+
+    def _load_waveform(self, filepath: str) -> None:
+        """Show ``filepath``'s waveform: from the cache, or as soon as a worker has analysed the song."""
+        self._stop_waveform_analysis()
+        current_req = self._waveform_req_id
 
         # Check persistent cache first (entries from older versions lack loudness: re-analyze those)
         disk_peaks = cache_mgr.get_peaks(filepath)
@@ -295,13 +296,6 @@ class PlayerMixin(AppBase):
 
     def _current_play_seconds(self) -> float:
         return float(min(self.track_duration or 10**9, self.audio_engine.current_play_seconds()))
-
-    def _start_clock(self, start_pos: float) -> None:
-        self.play_start_offset = start_pos
-        self.audio_engine.start_clock(start_pos)
-        self.play_clock_origin = self.audio_engine.play_clock_origin
-        self.play_guard_until = time.monotonic() + 0.45
-        self.is_paused = False
 
     def _being_replaced(self, path: str) -> bool:
         """True (and says so) while Save Clip or Restore Original is about to swap ``path``'s file.
@@ -481,22 +475,10 @@ class PlayerMixin(AppBase):
             self.playback_ctrl.seek(v, self.track_duration)
 
     def _seek_playback(self, seconds: float) -> None:
+        """Go on playing from ``seconds`` into the song."""
         if not self.selected_file_path:
             return
-        if hasattr(self, "playback_ctrl"):
-            self.playback_ctrl.seek(seconds, self.track_duration)
-        else:
-            seek_sec = max(0.0, min(self.track_duration or seconds, seconds))
-            try:
-                pygame.mixer.music.play(start=seek_sec)
-                self._start_clock(seek_sec)
-            except Exception:
-                try:
-                    pygame.mixer.music.rewind()
-                    pygame.mixer.music.set_pos(seek_sec)
-                    self._start_clock(seek_sec)
-                except Exception:
-                    self.set_status("Seeking to exact position not supported for this audio stream.")
+        self.playback_ctrl.seek(seconds, self.track_duration)
         self._render_waveform()
 
     def _draw_vu_meter(self, level: int = 0) -> None:

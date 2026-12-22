@@ -50,12 +50,14 @@ atexit.register(shutil.rmtree, _TEST_HOME, ignore_errors=True)
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
 TK_STARTUP_ATTEMPTS = 3
+# The start-up errors that come and go: Tcl could not read one of its own library files just then.
+_TK_STARTUP_HICCUPS = ("init.tcl", "auto.tcl", "tcl_findLibrary")
 
 
 def _retry_tk_startup() -> None:
-    """Make ``tk.Tk()`` try again when Tcl fails to start with "Can't find a usable init.tcl".
+    """Make ``tk.Tk()`` try again when Tcl fails to start with an error like "Can't find a usable init.tcl".
 
-    On the Windows CI runners that error appears now and then while a window is being created,
+    On the Windows CI runners, and when several test runs share a PC, such an error appears now and then while a window is being created,
     before any test code runs, and the same test passes on the next run. The suite opens well over
     a hundred windows, so one such hiccup would otherwise fail a whole CI run (and block a release).
     Any other start-up error, or one that keeps happening, is raised as usual.
@@ -71,7 +73,7 @@ def _retry_tk_startup() -> None:
                 real_init(self, *args, **kwargs)
                 return
             except tk.TclError as err:
-                if "init.tcl" not in str(err) or attempt == TK_STARTUP_ATTEMPTS:
+                if not any(text in str(err) for text in _TK_STARTUP_HICCUPS) or attempt == TK_STARTUP_ATTEMPTS:
                     raise
                 time.sleep(0.2 * attempt)
 

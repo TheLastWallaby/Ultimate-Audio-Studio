@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import tkinter as tk
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from app.config import YOUTUBE_RE, ffmpeg_path
-from app.core.errors import friendly_error, is_recognised
+from app.core.errors import batch_problem, friendly_error, is_recognised
 from app.models import SearchResult
 from app.ui import dialogs
 from app.ui.error_dialog import show_friendly_error
@@ -48,6 +49,14 @@ def _length_in_words(seconds: float) -> str:
     if minutes or not hours:
         parts.append(f"{minutes} minute{'s' if minutes != 1 else ''}")
     return " ".join(parts)
+
+
+def _failed_songs(failures: Sequence[tuple[str, str]], limit: int = 8) -> str:
+    """Bullet list of songs that could not be downloaded, each with a short reason."""
+    lines = [f"• {title[:60]} — {friendly_error(err, 'download').title}" for title, err in failures[:limit]]
+    if len(failures) > limit:
+        lines.append(f"... and {len(failures) - limit} more.")
+    return "\n".join(lines)
 
 
 class DownloadMixin(AppBase):
@@ -314,6 +323,9 @@ class DownloadMixin(AppBase):
             on_batch_complete=lambda files, tot: self._safe_after(
                 0, self._playlist_download_success, files, tot, list(failures), len(duplicates)
             ),
+            on_batch_stopped=lambda files, tot, err: self._safe_after(
+                0, self._playlist_download_stopped, files, tot, err, list(failures), len(duplicates)
+            ),
             on_cancelled=lambda: self._safe_after(0, self._download_cancelled),
             on_error=lambda err: self._safe_after(0, self._download_error, err),
             probed=probed,
@@ -327,6 +339,37 @@ class DownloadMixin(AppBase):
         """
         self._fresh_songs.add(filename)
         self.refresh_library(preserve_view=True)
+
+    def _playlist_download_stopped(
+        self, downloaded_files: list[str], total: int, err: str, failures: list[tuple[str, str]], already_there: int
+    ) -> None:
+        """Say why a playlist download ended early (no internet, full disk) and how to get the rest.
+
+        The link stays in the box, so that the rest is one click away once the problem is solved.
+        """
+        self._download_finished()
+        self.set_busy(False)
+        self.refresh_library(preserve_view=True)
+        count = len(downloaded_files)
+        full = batch_problem(err) == "full"
+        reason = "this computer's disk is full" if full else "the internet connection was lost"
+        self.set_status(f"Playlist download stopped: {count} of {total} songs saved to Library.", icon="⚠️")
+        parts = [f"The download stopped because {reason}. {count} of {total} songs were saved to your Library."]
+        if already_there:
+            parts.append(f"{already_there} song(s) were already in your Library.")
+        if failures:
+            parts.append(f"These {len(failures)} song(s) could not be downloaded:\n{_failed_songs(failures)}")
+        first_step = (
+            "• Empty the Recycle Bin, or delete files you no longer need."
+            if full
+            else "• Check that your computer is connected to the internet."
+        )
+        parts.append(
+            f"{first_step}\n"
+            "• Then download the same playlist again to get the rest. "
+            "Songs that are already in your Library are not added twice."
+        )
+        dialogs.show_warning(self.root, "Playlist Download Stopped", "\n\n".join(parts))
 
     def _playlist_download_success(
         self,
@@ -358,16 +401,11 @@ class DownloadMixin(AppBase):
             return
         self.set_status(f"Playlist download finished: {count} of {total} songs saved to Library.{had}", icon="⚠️")
         self._look_for_update_after_failure([err for _title, err in failures])
-        shown = failures[:8]
-        lines = [f"• {title[:60]} — {friendly_error(err, 'download').title}" for title, err in shown]
-        if len(failures) > len(shown):
-            lines.append(f"... and {len(failures) - len(shown)} more.")
-        failed_list = "\n".join(lines)
         dialogs.show_warning(
             self.root,
             "Some Songs Could Not Be Downloaded",
             f"{count} of {total} songs were saved to your Library.{had}\n\n"
-            f"These {len(failures)} song(s) could not be downloaded:\n{failed_list}\n\n"
+            f"These {len(failures)} song(s) could not be downloaded:\n{_failed_songs(failures)}\n\n"
             "You can try them again later, or search for a different version of each song.",
         )
         self._offer_ready_update([err for _title, err in failures])

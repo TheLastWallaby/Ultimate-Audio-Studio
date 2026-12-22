@@ -270,10 +270,12 @@ class PlaylistController:
         return True
 
     def rename_playlist(self, old_name: str, new_name: str) -> bool:
-        """Rename an existing playlist."""
+        """Rename a playlist, keeping its place in the list; a song just removed can still be put back."""
         if old_name not in self.playlists or new_name in self.playlists:
             return False
-        self.playlists[new_name] = self.playlists.pop(old_name)
+        self.playlists = {new_name if name == old_name else name: tracks for name, tracks in self.playlists.items()}
+        if self._last_removed and self._last_removed[0] == old_name:
+            self._last_removed = (new_name, *self._last_removed[1:])
         self.active_playlist_name = new_name
         return True
 

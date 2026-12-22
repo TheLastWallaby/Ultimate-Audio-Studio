@@ -329,6 +329,7 @@ class PlaylistMixin(AppBase):
         if not self.playlist_ctrl.rename_playlist(current, name):
             dialogs.show_warning(self.root, "Already Exists", f"A playlist named '{name}' already exists.")
             return
+        self.library_ctrl.playlist_renamed(current, name)
         self.save_playlists()
         self.refresh_playlist_dropdown()
         self.refresh_playlist_listbox()

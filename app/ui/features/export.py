@@ -62,6 +62,37 @@ def export_problems(report: ExportReport, drive: str = "The USB drive") -> str:
     return "\n\n".join(parts)
 
 
+def not_enough_space(target: UsbTarget, needed: int, playlist: str) -> str:
+    """Explain a drive without room for the export, and what to do about it."""
+    free = target.free_bytes or 0
+    text = (
+        f"The selected USB drive only has {free / 1024**2:.0f} MB of free space.\n\n"
+        f"This playlist needs about {needed / 1024**2:.0f} MB.\n\n"
+    )
+    if free + target.previous_bytes < needed:
+        return text + "Please delete files from the USB flash drive or use a drive with more free space."
+    # "Replace the old songs" sounds as if it made room first, so say why it does not.
+    return text + (
+        f"The songs from the earlier export of '{playlist}' take up {target.previous_bytes / 1024**2:.0f} MB. "
+        "They are only removed once the new songs are safely on the drive, so there must be room for both.\n\n"
+        f"To make room, delete the folder '{sanitize_filename(playlist or 'Playlist')}' from the USB drive. "
+        "Then export the playlist again."
+    )
+
+
+def quieter_note(report: ExportReport) -> str:
+    """Names the songs that stay below the others in volume ("" when there are none).
+
+    Not one of the ``export_problems``: these songs were exported well, there is nothing to repair.
+    """
+    if not report.quieter:
+        return ""
+    return (
+        f"{len(report.quieter)} song(s) may still sound a little quieter than the others, because making "
+        f"them louder would have spoiled the sound:\n{_listed(report.quieter)}"
+    )
+
+
 class ExportMixin(AppBase):
     """Step 3 export: USB drive detection/eject and USB/CD playlist export."""
 
@@ -392,17 +423,11 @@ class ExportMixin(AppBase):
                 return
             clear_existing = answer == "replace"
 
-        if target.free_bytes is not None:
-            free_bytes = target.free_bytes
-            if free_bytes < est_bytes:
-                dialogs.show_warning(
-                    self.root,
-                    "Not Enough Space on the USB Drive",
-                    f"The selected USB drive only has {free_bytes / 1024**2:.0f} MB of free space.\n\n"
-                    f"This playlist needs about {est_bytes / 1024**2:.0f} MB.\n\n"
-                    "Please delete files from the USB flash drive or use a drive with more free space.",
-                )
-                return
+        if target.free_bytes is not None and target.free_bytes < est_bytes:
+            dialogs.show_warning(
+                self.root, "Not Enough Space on the USB Drive", not_enough_space(target, est_bytes, playlist)
+            )
+            return
 
         self._export_drive_root = drive_root
         self._begin_export("Exporting...", f"Exporting {len(files)} songs to the USB flash drive...")
@@ -550,6 +575,7 @@ class ExportMixin(AppBase):
     ) -> None:
         """Report a finished USB export of ``playlist`` and offer to eject the drive it was written to."""
         problems = export_problems(report)
+        note = quieter_note(report)
         if report.stopped == "removed":
             self._end_export("USB export stopped: the drive was unplugged.")
             dialogs.show_warning(self.root, "Export Stopped", problems)  # there is nothing left to eject
@@ -573,6 +599,8 @@ class ExportMixin(AppBase):
         playlist_file = report.playlist_file or f"00_{clean_pl}.m3u"
         if problems:
             msg = f"Exported {report.exported} of {report.total} song(s) to the USB flash drive.\n\n{problems}"
+            if note:
+                msg += f"\n\n{note}"
             dialogs.show_warning(self.root, "Export Finished with Some Problems", msg)
             title = "Eject USB Drive"
             question = "Would you like to safely eject the USB flash drive now so you can unplug it?"
@@ -580,7 +608,9 @@ class ExportMixin(AppBase):
             title = "Export Finished"
             question = (
                 f"Your playlist was copied to the USB flash drive, with a '{playlist_file}' playlist file "
-                "for car stereos and media players.\n\nBefore unplugging it, the drive should be ejected."
+                "for car stereos and media players.\n\n"
+                + (f"{note}\n\n" if note else "")
+                + "Before unplugging it, the drive should be ejected."
             )
         if dialogs.ask_yes_no(self.root, title, question, yes="Eject the drive now", no="Not now", icon="✅"):
             self._eject_drive(drive_label, drive_root)
@@ -596,8 +626,9 @@ class ExportMixin(AppBase):
         message = "You can take the CD out and play it now."
         if report.cd_note:
             message += f"\n\n{report.cd_note}"
-        if problems:
-            message += f"\n\n{problems}"
+        for remark in (problems, quieter_note(report)):
+            if remark:
+                message += f"\n\n{remark}"
         dialogs.show_info(self.root, "Your CD is ready", message, button="Done", icon="💿")
 
     def _export_error(self, err: str) -> None:

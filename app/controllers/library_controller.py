@@ -1,4 +1,4 @@
-"""Library controller handling scanning, search filtering, renaming, file import, and safe deletion with undo."""
+"""Library controller handling scanning, renaming, file import, and safe deletion with undo."""
 
 from __future__ import annotations
 
@@ -7,16 +7,14 @@ import ctypes
 import logging
 import os
 import re
-import shutil
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
-from app.config import AUDIO_EXTS, log_error
-from app.core.file_utils import copy_file_atomic, replace_with_retry, unused_path
+from app.config import AUDIO_EXTS
+from app.core.file_utils import copy_file_atomic, remove_work_file, replace_with_retry, unused_path
 from app.core.task_manager import task_mgr
 from app.services.clipper import discard_orphan_backup, find_orphan_backups, original_backup_path
 
@@ -26,8 +24,6 @@ except ImportError:
     _send2trash = None
 
 logger = logging.getLogger(__name__)
-
-MetadataFn = Callable[[str], Mapping[str, Any]]
 
 UNDO_DIR_NAME = ".undo_trash"
 # Temporary files this app makes in the Library folder while it copies, clips or restores a song. Each
@@ -119,7 +115,7 @@ def remove_stale_work_files(folder: Path) -> int:
             ):
                 logger.info("Put %s back in the Library after an interrupted save", match.group("song"))
             else:
-                entry.unlink()
+                remove_work_file(entry)  # earlier versions left read-only copies of songs from a CD
             handled += 1
         except OSError as err:
             logger.warning("Could not tidy the leftover file %s: %s", entry.name, err)
@@ -161,11 +157,19 @@ def _trash_staged_file(staging_path: str | Path, orig_path: str | Path | None) -
 PendingDelete = tuple[str, str, str, list[tuple[str, list[int]]]]
 
 
-def _trash_pending(pending: Sequence[PendingDelete]) -> None:
-    """Send staged deletes (and the trim backups staged with them) to the Recycle Bin."""
-    for orig_path, staging_path, _name, _playlists in pending:
+def _trash_pending(pending: Sequence[PendingDelete]) -> tuple[str, ...]:
+    """Send staged deletes (and the trim backups staged with them) to the Recycle Bin.
+
+    Returns the songs that Windows would not recycle and that are therefore back in the Library.
+    """
+    kept: list[str] = []
+    for orig_path, staging_path, name, _playlists in pending:
+        song = Path(orig_path)
+        name_taken = song.exists()  # by a newer song: that one is not the deleted song coming back
         _trash_staged_file(original_backup_path(staging_path), original_backup_path(orig_path))
-        _trash_staged_file(staging_path, orig_path)
+        if not _trash_staged_file(staging_path, orig_path) and not name_taken and song.exists():
+            kept.append(name)
+    return tuple(kept)
 
 
 def _replace_song(src: Path, dest: Path) -> None:
@@ -206,15 +210,21 @@ def _replace_song(src: Path, dest: Path) -> None:
 
 
 class LibraryController:
-    """Manages audio files in the music library, search queries, renaming, and safe deletion with undo."""
+    """Manages audio files in the music library, renaming, and safe deletion with undo."""
 
     def __init__(self, app: object) -> None:
         self.app = app
         self._pending_deletes: list[PendingDelete] = []
-        self._search_index: dict[str, str] = {}
+        # Called (on a worker thread) with the names of deleted songs that are back in the Library
+        # because the Recycle Bin did not take them.
+        self.on_not_recycled: Callable[[tuple[str, ...]], None] | None = None
 
     def scan_files(self, folder: str | Path) -> list[str]:
         """The audio file names in ``folder``, sorted; empty when the folder cannot be read.
+
+        A folder that is missing is left missing. Creating it here put an empty folder where the
+        songs should be, and the window then said "Your Library is empty" instead of saying that
+        the music folder cannot be found.
 
         The app's own unfinished files are left out: a clip is cut under a temporary ``.mp3`` name
         in this folder, and it would otherwise show as a song until the save has finished.
@@ -223,21 +233,12 @@ class LibraryController:
         if not str(folder):
             return []
         try:
-            library.mkdir(parents=True, exist_ok=True)
             names = [entry.name for entry in library.iterdir()]
         except OSError as err:
             logger.warning("The Library folder %s could not be read: %s", library, err)
             return []
         songs = [name for name in names if name.lower().endswith(AUDIO_EXTS) and not _WORK_FILE_RE.match(name)]
         return sorted(songs, key=str.lower)
-
-    def scan_and_filter(
-        self, folder: str, query: str = "", get_metadata_fn: MetadataFn | None = None
-    ) -> tuple[list[str], list[str]]:
-        """Scan folder for audio files and filter by query."""
-        files = self.scan_files(folder)
-        visible = self.filter_files(files, folder, query, get_metadata_fn=get_metadata_fn)
-        return files, visible
 
     @staticmethod
     def build_import_plan(
@@ -278,48 +279,6 @@ class LibraryController:
                 dest_exists.append(dest.name)
         return planned, dest_exists
 
-    def update_search_index(self, folder: str, files: Sequence[str], get_metadata_fn: MetadataFn | None = None) -> None:
-        """Pre-index searchable strings for library files."""
-        for f in files:
-            f_path = os.path.join(folder, f)
-            if f_path not in self._search_index:
-                meta = get_metadata_fn(f_path) if get_metadata_fn else {}
-                title = meta.get("title", "") if meta else ""
-                artist = meta.get("artist", "") if meta else ""
-                self._search_index[f_path] = f"{f} {title} {artist}".lower()
-
-    def invalidate_search_index(self, filepath: str | None = None) -> None:
-        """Invalidate search index for single file or entire library."""
-        if filepath:
-            self._search_index.pop(filepath, None)
-            norm = os.path.abspath(filepath).lower()
-            keys_to_del = [k for k in self._search_index if os.path.abspath(k).lower() == norm]
-            for k in keys_to_del:
-                self._search_index.pop(k, None)
-        else:
-            self._search_index.clear()
-
-    def filter_files(
-        self, files: Sequence[str], folder: str, query: str, get_metadata_fn: MetadataFn | None = None
-    ) -> list[str]:
-        """Filter files by search query matching filename, title, or artist via pre-indexed lookup."""
-        q = (query or "").strip().lower()
-        if not q:
-            return list(files)
-        matches = []
-        for f in files:
-            f_path = os.path.join(folder, f)
-            searchable = self._search_index.get(f_path)
-            if searchable is None:
-                meta = get_metadata_fn(f_path) if get_metadata_fn else {}
-                title = meta.get("title", "") if meta else ""
-                artist = meta.get("artist", "") if meta else ""
-                searchable = f"{f} {title} {artist}".lower()
-                self._search_index[f_path] = searchable
-            if q in searchable:
-                matches.append(f)
-        return matches
-
     def rename_file(self, old_path: str, new_name: str, playlists: dict[str, list[str]]) -> str:
         """Rename a song on disk and in every playlist; returns its new path. Raises OSError."""
         old = Path(old_path)
@@ -347,8 +306,6 @@ class LibraryController:
                     logger.error("Original retained at %s after rollback failed: %s", new_backup, rollback)
                     raise OSError("The original song could not be put back") from err
             raise
-        self.invalidate_search_index(old_path)
-        self.invalidate_search_index(new_path)
         for tracks in playlists.values():
             for idx, track in enumerate(tracks):
                 if _path_key(Path(track)) == old_key:
@@ -363,16 +320,18 @@ class LibraryController:
         return self._stage_one_delete(filepath, playlists)
 
     def stage_delete_many(
-        self, filepaths: list[str], playlists: dict[str, list[str]]
+        self, filepaths: list[str], playlists: dict[str, list[str]], same_batch: bool = False
     ) -> tuple[list[str], list[tuple[str, OSError]]]:
         """Stage several files for deletion as one undoable batch.
 
         Returns the staged file names and ``(file name, error)`` for files that could not be moved
         (for example because another program has them open); those stay in the Library untouched.
+        ``same_batch`` adds the files to the batch staged last, so that one Undo brings back both.
         """
         if _send2trash is None:
             raise OSError("The Recycle Bin is unavailable")
-        self.flush_pending_trash(background=True)
+        if not same_batch:
+            self.flush_pending_trash(background=True)
         staged: list[str] = []
         failed: list[tuple[str, OSError]] = []
         for filepath in filepaths:
@@ -389,41 +348,48 @@ class LibraryController:
         The file keeps its real name inside a unique sub-folder, and is moved back to its original
         location before going to the Recycle Bin, so a later 'Restore' from the Bin works normally.
         """
-        folder = os.path.dirname(filepath)
-        filename = os.path.basename(filepath)
-        staging_dir = os.path.join(folder, UNDO_DIR_NAME, uuid.uuid4().hex)
-        os.makedirs(staging_dir, exist_ok=True)
-        _hide_path(os.path.join(folder, UNDO_DIR_NAME))
-        staging_path = os.path.join(staging_dir, filename)
+        song = Path(filepath)
+        undo_root = song.parent / UNDO_DIR_NAME
+        staging_dir = undo_root / uuid.uuid4().hex
+        staging_dir.mkdir(parents=True)
+        _hide_path(str(undo_root))
+        staged = staging_dir / song.name
 
-        # Move first: if the file is locked, playlists must stay as they were.
+        # Move first: if the file is locked, playlists must stay as they were. A rename, never a
+        # copy: copying a song that is in use left a second, full-size copy in the undo folder.
         try:
-            shutil.move(filepath, staging_path)
+            song.rename(staged)
         except OSError:
             with contextlib.suppress(OSError):
-                os.rmdir(staging_dir)
+                staging_dir.rmdir()
             raise
 
         # The untrimmed backup of a trimmed song goes (and comes back on Undo) with it.
-        backup = original_backup_path(filepath)
-        if os.path.isfile(backup):
+        backup = Path(original_backup_path(filepath))
+        if backup.is_file():
             try:
-                shutil.move(backup, original_backup_path(staging_path))
-            except OSError as e:
-                log_error(f"stage backup {backup}: {e}")
+                backup.rename(original_backup_path(str(staged)))
+            except OSError as err:
+                logger.warning("The backup of %s could not be staged with it: %s", song.name, err)
 
         # Remember playlists where this track was present
-        target = os.path.abspath(filepath).lower()
+        target = _path_key(song)
         affected_playlists = []
         for pl_name, tracks in playlists.items():
-            indices = [i for i, t in enumerate(tracks) if os.path.abspath(t).lower() == target]
+            indices = [i for i, track in enumerate(tracks) if _path_key(Path(track)) == target]
             if indices:
                 affected_playlists.append((pl_name, indices))
-                playlists[pl_name] = [t for t in tracks if os.path.abspath(t).lower() != target]
+                playlists[pl_name] = [track for track in tracks if _path_key(Path(track)) != target]
 
-        self.invalidate_search_index(filepath)
-        self._pending_deletes.append((filepath, staging_path, filename, affected_playlists))
-        return filename
+        self._pending_deletes.append((filepath, str(staged), song.name, affected_playlists))
+        return song.name
+
+    def playlist_renamed(self, old_name: str, new_name: str) -> None:
+        """Let Undo put deleted songs back into a playlist that has a new name since."""
+        self._pending_deletes = [
+            (path, staged, name, [(new_name if pl == old_name else pl, places) for pl, places in affected])
+            for path, staged, name, affected in self._pending_deletes
+        ]
 
     def undo_delete(self, playlists: dict[str, list[str]]) -> UndoResult:
         """Put the staged deleted file(s) back in the Library and the playlists.
@@ -459,7 +425,6 @@ class LibraryController:
                 logger.error("Undo could not put %s back: %s", Path(orig_path).name, err)
                 still_staged.append(entry)
                 continue
-            self.invalidate_search_index(target)
             for pl_name, indices in affected_playlists:
                 if pl_name in playlists:
                     for idx in indices:
@@ -476,14 +441,20 @@ class LibraryController:
 
         ``background`` does the moving on a worker, for calls from the window's thread: the Recycle
         Bin can take seconds for a big file or a slow drive. Without it (closing, restarting) the
-        files are in the Recycle Bin when this returns.
+        files are in the Recycle Bin when this returns. ``on_not_recycled`` hears of the songs that
+        could not be moved there.
         """
         pending, self._pending_deletes = self._pending_deletes, []
         if not pending:
             return
-        if background and task_mgr.submit_task(_trash_pending, pending) is not None:
-            return
-        _trash_pending(pending)
+
+        def _recycle() -> None:
+            kept = _trash_pending(pending)
+            if kept and self.on_not_recycled is not None:
+                self.on_not_recycled(kept)
+
+        if not background or task_mgr.submit_task(_recycle) is None:
+            _recycle()
 
     @staticmethod
     def recover_stranded_deletes(folder: str | Path | None) -> int:
@@ -525,6 +496,7 @@ class LibraryController:
 
         Each file is copied under a temporary name and renamed when complete, so a source that
         vanishes halfway never leaves a cut-off song (or damages one that was being replaced).
+        A Library folder that was deleted is made again, as a download does.
         A song that is already in the Library is replaced only after the old one is in the
         Recycle Bin, where the user can get it back.
         """
@@ -543,6 +515,7 @@ class LibraryController:
                     if replacing:
                         _replace_song(src_path, dest_path)
                     else:
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
                         discard_orphan_backup(dest_path)
                         copy_file_atomic(src_path, dest_path)
                 except OSError as err:

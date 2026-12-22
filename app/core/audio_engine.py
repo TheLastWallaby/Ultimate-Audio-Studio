@@ -9,12 +9,15 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pygame
 
 from app.config import PREVIEW_CACHE_DIR, run_ffmpeg
 from app.core.metadata import read_track_metadata
+from app.core.task_manager import task_mgr
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +26,10 @@ logger = logging.getLogger(__name__)
 _CONVERT_TIMEOUT_MIN_SEC = 60
 _CONVERT_TIMEOUT_MAX_SEC = 1800
 _CONVERT_TIMEOUT_UNKNOWN_SEC = 600
+# Starting an MP3 part way through decodes everything before that place: about half a second for
+# every quarter of an hour on a fast PC, and several times that on a slow one. From this place on, a
+# worker does it. The other formats (and converted songs, which are WAVs) start anywhere at once.
+SLOW_START_SEC = 60.0
 
 
 def _conversion_timeout_sec(filepath: str) -> int:
@@ -35,6 +42,15 @@ def _conversion_timeout_sec(filepath: str) -> int:
 
 class NoAudioDeviceError(pygame.error):
     """No speakers or headphones could be opened, so nothing can be played."""
+
+
+@dataclass(slots=True)
+class _Seek:
+    """A place in the loaded song that a worker is finding right now."""
+
+    file_pos: float
+    clock_pos: float
+    paused: bool = False  # Pause was pressed before the place was found
 
 
 def _has_content(path: Path) -> bool:
@@ -64,10 +80,20 @@ class AudioEngine:
         self.use_volume_curve = use_volume_curve
         # AGENTS.md invariant: 8192-sample buffer avoids crackling on slow machines.
         self.buffer_samples = 8192
+        # While a worker finds a place in a long MP3, every other call to the mixer waits until it is
+        # done, for a second or more. ``_seek_lock`` guards the notes left for that worker instead;
+        # the worker holds ``_mixer_lock`` throughout, for the few calls that really have to wait.
+        self._seek_lock = threading.RLock()
+        self._mixer_lock = threading.Lock()
+        self._seek: _Seek | None = None  # None while the worker runs: playback was stopped
+        self._seek_running = False
+        self._slow_to_seek = False  # the loaded file is an MP3
         self._cache_lock = threading.Lock()
         # One lock per converted file: loading a song converts it ahead of time and Play converts it
         # too, and the second run must wait for the first instead of reading its half-written file.
         self._convert_locks: dict[str, threading.Lock] = {}
+        # The conversions running now, by song, so one can be stopped (``stop_converting``).
+        self._conversions: dict[str, threading.Event] = {}
         self._init_mixer()
 
     def _init_mixer(self) -> bool:
@@ -97,7 +123,14 @@ class AudioEngine:
             raise NoAudioDeviceError("No audio output device is available (mixer not initialized)")
 
     def release_audio_file(self) -> None:
-        """Safely stops and unloads pygame mixer handles to prevent Windows file locking."""
+        """Safely stops and unloads pygame mixer handles to prevent Windows file locking.
+
+        While a worker is still finding a place in the song, it lets go of the file when it is done.
+        """
+        with self._seek_lock:
+            if self._seek_running:
+                self._seek = None
+                return
         with contextlib.suppress(Exception):
             pygame.mixer.music.stop()
             if hasattr(pygame.mixer.music, "unload"):
@@ -150,21 +183,33 @@ class AudioEngine:
         self._remember_playable(filepath, str(wav))
         return str(wav)
 
-    @staticmethod
-    def _convert_to_wav(filepath: str, wav: Path) -> bool:
+    def stop_converting(self, filepath: str) -> None:
+        """Stop a conversion of ``filepath`` that is running: it holds the song open until it is done."""
+        with self._cache_lock:
+            running = self._conversions.get(str(Path(filepath).absolute()).casefold())
+        if running is not None:
+            running.set()
+
+    def _convert_to_wav(self, filepath: str, wav: Path) -> bool:
         """Convert ``filepath`` to ``wav`` with FFmpeg; True when a complete WAV is in place.
 
         FFmpeg writes under a temporary name that is renamed only after a clean finish, so a run
         that times out or fails never leaves a half-written WAV that a later call would play.
         """
         partial = wav.with_name(f"{wav.name}.{os.getpid()}.{threading.get_ident()}.partial")
+        song_key = str(Path(filepath).absolute()).casefold()
+        stop = threading.Event()
+        with self._cache_lock:
+            self._conversions[song_key] = stop
         try:
             wav.parent.mkdir(parents=True, exist_ok=True)
             args = ["-y", "-i", filepath, "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", "-f", "wav", str(partial)]
-            result = run_ffmpeg(args, timeout=_conversion_timeout_sec(filepath))
+            result = run_ffmpeg(args, timeout=_conversion_timeout_sec(filepath), cancel_event=stop)
             if result.returncode == 0 and _has_content(partial):
                 os.replace(partial, wav)
                 return True
+            if stop.is_set():
+                return False
             logger.warning(
                 "Converting %s for playback failed (code %s): %s",
                 Path(filepath).name,
@@ -174,6 +219,8 @@ class AudioEngine:
         except OSError as err:
             logger.warning("Converting %s for playback failed: %s", Path(filepath).name, err)
         finally:
+            with self._cache_lock:
+                self._conversions.pop(song_key, None)
             # Gone after a successful rename; a leftover is never read, so a failure here is harmless.
             with contextlib.suppress(OSError):
                 partial.unlink()
@@ -232,13 +279,72 @@ class AudioEngine:
             return self.play_start_offset + (time.monotonic() - self.play_clock_origin)
         return self.play_start_offset
 
-    def load_and_play(self, filepath: str, start_sec: float = 0.0) -> None:
-        """Load and start playback from start_sec; raises NoAudioDeviceError when nothing can be heard."""
+    @contextlib.contextmanager
+    def _mixer_free(self) -> Iterator[None]:
+        """Hold the mixer to load another file, dropping (and waiting for) a search in the last one."""
+        with self._seek_lock:
+            self._seek = None
+        with self._mixer_lock:
+            yield
+
+    def load_and_play(self, filepath: str, start_sec: float = 0.0, clock_pos: float | None = None) -> None:
+        """Load and start playback from start_sec; raises NoAudioDeviceError when nothing can be heard.
+
+        ``clock_pos`` is what the timeline shows for that place, when it is not ``start_sec`` (a clip
+        preview file starts at the clip's place in the song).
+        """
         self.ensure_mixer()
         playable = self.get_playable_audio_path(filepath)
-        pygame.mixer.music.load(playable)
-        pygame.mixer.music.play(start=start_sec)
-        self.start_clock(start_sec)
+        with self._mixer_free():
+            pygame.mixer.music.load(playable)
+            self._slow_to_seek = Path(playable).suffix.lower() == ".mp3"
+        self.play_from(start_sec, clock_pos)
+
+    def play_from(self, file_pos: float, clock_pos: float | None = None) -> None:
+        """Play the loaded file from ``file_pos`` seconds; raises pygame.error when it cannot start there.
+
+        Far into an MP3 this returns at once and a worker finds the place. The clock stands still at
+        the new place until the sound starts; a newer place, Pause and Stop count meanwhile.
+        """
+        clock = file_pos if clock_pos is None else clock_pos
+        with self._seek_lock:
+            if self._seek_running or (self._slow_to_seek and file_pos >= SLOW_START_SEC):
+                self._seek = _Seek(file_pos, clock)
+                self.seek_clock(clock, is_playing=False)
+                if self._seek_running:
+                    return
+                self._seek_running = True
+                if task_mgr.submit_task(self._find_place) is not None:
+                    return
+                self._seek, self._seek_running = None, False  # the app is closing
+        pygame.mixer.music.play(start=file_pos)
+        self.start_clock(clock)
+
+    def _find_place(self) -> None:
+        """Start the loaded file at the place asked for last (worker threads only)."""
+        with self._mixer_lock:
+            while True:
+                with self._seek_lock:
+                    wanted = self._seek
+                    if wanted is None:  # stopped meanwhile
+                        self._seek_running = False
+                        self.release_audio_file()
+                        return
+                try:
+                    pygame.mixer.music.play(start=wanted.file_pos)
+                except pygame.error as err:
+                    # Nothing plays now, so the player ends the song as if it had run out.
+                    logger.warning("The song could not be started at %.0f s: %s", wanted.file_pos, err)
+                with self._seek_lock:
+                    if self._seek is not wanted:
+                        continue
+                    self._seek, self._seek_running = None, False
+                    self.set_volume(self._master_volume)  # it may have been changed meanwhile
+                    if wanted.paused:
+                        pygame.mixer.music.pause()
+                    else:
+                        self.start_clock(wanted.clock_pos)
+                    return
 
     def play_preview(self, filepath: str) -> None:
         """Play a short preview file from its start; raises NoAudioDeviceError when nothing can be heard.
@@ -247,16 +353,28 @@ class AudioEngine:
         preview has ended. The caller keeps its own time for the preview.
         """
         self.ensure_mixer()
-        pygame.mixer.music.load(filepath)
-        pygame.mixer.music.play()
+        with self._mixer_free():
+            pygame.mixer.music.load(filepath)
+            self._slow_to_seek = False
+            pygame.mixer.music.play()
 
     def pause(self) -> None:
         """Pause playback."""
-        self.pause_clock()
+        with self._seek_lock:
+            self.pause_clock()
+            if self._seek_running:
+                if self._seek is not None:
+                    self._seek.paused = True
+                return
         pygame.mixer.music.pause()
 
     def unpause(self) -> None:
         """Unpause playback."""
+        with self._seek_lock:
+            if self._seek_running:
+                if self._seek is not None:
+                    self._seek.paused = False
+                return  # the clock starts with the sound
         pygame.mixer.music.unpause()
         self.start_clock(self.play_start_offset)
 
@@ -278,13 +396,16 @@ class AudioEngine:
         """Set master volume between 0.0 and 1.0 with perceptual logarithmic taper (vol^2) and auto-level scaling."""
         try:
             self._master_volume = max(0.0, min(1.0, float(vol)))
-            if use_curve is not None:
-                self.use_volume_curve = bool(use_curve)
-            scaled = (self._master_volume**2) if getattr(self, "use_volume_curve", False) else self._master_volume
-            effective = scaled * (self._current_gain_factor if self.auto_level_enabled else 1.0)
-            pygame.mixer.music.set_volume(max(0.0, min(1.0, effective)))
-        except Exception:
-            pass
+        except (TypeError, ValueError):
+            logger.warning("Not a volume: %r", vol)
+            return
+        if use_curve is not None:
+            self.use_volume_curve = bool(use_curve)
+        with self._seek_lock:
+            if self._seek_running:
+                return  # applied when the place has been found
+        with contextlib.suppress(pygame.error):  # no sound device: there is nothing to set
+            pygame.mixer.music.set_volume(self.effective_volume)
 
     def set_auto_level(self, enabled: bool) -> None:
         """Toggle player-side loudness leveling during playback."""
@@ -298,8 +419,11 @@ class AudioEngine:
             self.set_volume(self._master_volume)
 
     def is_busy(self) -> bool:
-        """Check if mixer is currently playing."""
+        """Check if mixer is currently playing (or about to, once a worker has found the place)."""
+        with self._seek_lock:
+            if self._seek_running:
+                return self._seek is not None
         try:
             return bool(pygame.mixer.music.get_busy())
-        except Exception:
+        except pygame.error:  # the mixer is not running
             return False
