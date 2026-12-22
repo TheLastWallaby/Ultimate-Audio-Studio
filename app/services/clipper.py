@@ -103,6 +103,23 @@ def _ensure_original_backup(song: Path) -> Path:
     return backup
 
 
+def _recycle(song: Path) -> None:
+    """Move ``song`` to the Recycle Bin, trying again while something still has it open; raises OSError.
+
+    The app's own FFmpeg lets go of a song a moment after it was told to stop.
+    """
+    if _send2trash is None:
+        return
+    for attempt in range(5):
+        try:
+            _send2trash(str(song))
+            return
+        except OSError as err:
+            logger.info("%s cannot be moved to the Recycle Bin yet: %s", song.name, err)
+            time.sleep(0.08 * (attempt + 1))
+    _send2trash(str(song))
+
+
 def restore_original(song_path: str | Path) -> None:
     """Put the untrimmed original back in place of the trimmed song.
 
@@ -119,8 +136,8 @@ def restore_original(song_path: str | Path) -> None:
     ready = song.with_name(f"{song.name}.{os.getpid()}.restoring")
     try:
         copy_file_atomic(backup, ready)
-        if song.exists() and _send2trash is not None:
-            _send2trash(str(song))
+        if song.exists():
+            _recycle(song)
         _replace_with_retry(ready, song)
     finally:
         with contextlib.suppress(OSError):  # gone after a successful swap; the backup still holds the original
@@ -198,8 +215,8 @@ def _clip_args(
     trimmed = f"asetpts=PTS-STARTPTS,atrim=start={s_time:.3f}:duration={dur:.3f},{audio_filter}"
     args = ["-y", "-i", filepath, "-af", trimmed]
     if cover == "none":
-        return args + mp3_audio_only_args() + retitle
-    return args + mp3_output_args(cover) + retitle
+        return args + mp3_audio_only_args(filepath) + retitle
+    return args + mp3_output_args(filepath, cover) + retitle
 
 
 def _has_content(path: Path) -> bool:

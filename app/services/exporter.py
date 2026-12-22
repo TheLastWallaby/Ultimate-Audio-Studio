@@ -196,7 +196,7 @@ def _encode_mp3(
         args = ["-y", "-i", str(filepath)]
         if normalize:
             args += ["-af", loudnorm_filter(stats)]
-        args += mp3_output_args("copy" if cover == "copy" else "mjpeg", resample_44k=True)
+        args += mp3_output_args(filepath, "copy" if cover == "copy" else "mjpeg", resample_44k=True)
         if _ffmpeg_to(args, Path(dest_file), "mp3", cancel_event):
             return True
         if cancel_event is not None and cancel_event.is_set():
@@ -351,7 +351,9 @@ def _prepare_track(job: _Job, source: Path, dest: Path) -> Volume:
         raise OSError("Drive unavailable")
     if mp3:
         copy_file_atomic(source, dest)
-    elif not _ffmpeg_to(["-y", "-i", str(source), *mp3_audio_only_args(resample_44k=True)], dest, "mp3", job.token):
+    elif not _ffmpeg_to(
+        ["-y", "-i", str(source), *mp3_audio_only_args(source, resample_44k=True)], dest, "mp3", job.token
+    ):
         raise _NotConvertible(source.name)
     return fallback
 
