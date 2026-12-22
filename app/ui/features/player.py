@@ -222,6 +222,12 @@ class PlayerMixin(AppBase):
         if self._waveform_loading:
             self._waveform_queue.put((filepath, current_req, self._active_waveform_cancel))
 
+    def _read_waveform_again(self, path: str) -> None:
+        """Show the waveform of a song that was to be changed but was not, if it is still in the player."""
+        loaded = self.selected_file_path
+        if loaded is not None and Path(loaded).absolute() == Path(path).absolute():
+            self._load_waveform(loaded)
+
     def toggle_waveform_zoom(self) -> None:
         if hasattr(self, "waveform_view"):
             self.waveform_view.toggle_zoom()

@@ -632,9 +632,7 @@ class LibraryMixin(AppBase):
             # has puts that name in the list too.
             shown = str(self._cached_metadata(old_path, probe=False).get("title") or "")
             if shown and shown != old.stem:
-                is_loaded = _same_song(self.selected_file_path, old_path)
-                if is_loaded:
-                    self.stop_audio()
+                is_loaded = self._free_for_rename(old_path)
                 self._write_song_title(old_path, old_name, reload_player=is_loaded)
             return
         new_name = sanitize_filename(answer.text) + old.suffix
@@ -648,15 +646,25 @@ class LibraryMixin(AppBase):
             )
             return
 
-        # Only the song in the player is held open by it. Stopping for any other song would cut the
-        # music off (and make a playlist skip ahead) for no reason.
-        is_loaded = _same_song(self.selected_file_path, old_path)
+        self._try_rename(old_path, new_name, self._free_for_rename(old_path))
+
+    def _free_for_rename(self, path: str) -> bool:
+        """Stop everything in the app that keeps this song open; True when it is the song in the player.
+
+        Windows does not rename a file that is open, and reading the waveform of a long song or
+        converting one takes longer than a rename is tried again. Only the song in the player is
+        held open by it: stopping for any other song would cut the music off (and make a playlist
+        skip ahead) for no reason.
+        """
+        is_loaded = _same_song(self.selected_file_path, path)
         if is_loaded:
             self.stop_audio()
-
-        self._try_rename(old_path, new_name, is_loaded)
+            self._stop_waveform_analysis()
+        self.audio_engine.stop_converting(path)
+        return is_loaded
 
     def _try_rename(self, old_path: str, new_name: str, is_loaded: bool, attempt: int = 0) -> None:
+        """Rename the song now, or in a moment when something still has it open; then update its title."""
         if self._is_shutting_down:
             return
         sel = listbox_selection(self.listbox_lib)
@@ -667,15 +675,17 @@ class LibraryMixin(AppBase):
             or self._replacing_song is not None
             or is_loaded != _same_song(self.selected_file_path, old_path)
         ):
+            self._read_waveform_again(old_path)
             self.set_status("The song was busy. Select it and try renaming it again.")
             return
         try:
             new_path = self.library_ctrl.rename_file(old_path, new_name, self.playlists)
         except OSError as err:
-            if getattr(err, "winerror", None) in (32, 33) and attempt < 5:
+            if getattr(err, "winerror", None) in _IN_USE_WINERRORS and attempt < 5:
                 self._safe_after(80 * (attempt + 1), self._try_rename, old_path, new_name, is_loaded, attempt + 1)
                 return
             logger.error("Could not rename %s: %s", old_path, err)
+            self._read_waveform_again(old_path)
             show_friendly_error(self.root, err, "generic")
             return
         if _same_song(self._pending_library_song, old_path):
