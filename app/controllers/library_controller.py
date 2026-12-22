@@ -212,6 +212,10 @@ class LibraryController:
     def scan_files(self, folder: str | Path) -> list[str]:
         """The audio file names in ``folder``, sorted; empty when the folder cannot be read.
 
+        A folder that is missing is left missing. Creating it here put an empty folder where the
+        songs should be, and the window then said "Your Library is empty" instead of saying that
+        the music folder cannot be found.
+
         The app's own unfinished files are left out: a clip is cut under a temporary ``.mp3`` name
         in this folder, and it would otherwise show as a song until the save has finished.
         """
@@ -219,7 +223,6 @@ class LibraryController:
         if not str(folder):
             return []
         try:
-            library.mkdir(parents=True, exist_ok=True)
             names = [entry.name for entry in library.iterdir()]
         except OSError as err:
             logger.warning("The Library folder %s could not be read: %s", library, err)
@@ -467,6 +470,7 @@ class LibraryController:
 
         Each file is copied under a temporary name and renamed when complete, so a source that
         vanishes halfway never leaves a cut-off song (or damages one that was being replaced).
+        A Library folder that was deleted is made again, as a download does.
         A song that is already in the Library is replaced only after the old one is in the
         Recycle Bin, where the user can get it back.
         """
@@ -485,6 +489,7 @@ class LibraryController:
                     if replacing:
                         _replace_song(src_path, dest_path)
                     else:
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
                         discard_orphan_backup(dest_path)
                         copy_file_atomic(src_path, dest_path)
                 except OSError as err:
