@@ -19,10 +19,17 @@ from typing import Literal
 from app.config import log_error, run_ffmpeg, sanitize_filename
 from app.core.cache_manager import cache_mgr
 from app.core.errors import friendly_error
-from app.core.file_utils import copy_file_atomic, fsync_file, replace_with_retry, unused_path
+from app.core.file_utils import copy_file_atomic, fsync_file, replace_with_retry
 from app.core.process_utils import CancelToken
+from app.services.export_files import (
+    NO_EARLIER_EXPORT,
+    EarlierExport,
+    export_name,
+    publish_export,
+    read_earlier_export,
+    settle_interrupted_exports,
+)
 from app.services.export_files import find_previous_export as find_previous_export
-from app.services.export_files import publish_export
 from app.services.ffmpeg_args import mp3_audio_only_args, mp3_output_args
 from app.services.parallel import encoders_at_once, in_order
 
@@ -268,11 +275,14 @@ class _Track:
     volume: Volume
 
 
-def _write_m3u(folder: Path, stage: Path, playlist: str, tracks: Sequence[_Track]) -> list[Path]:
+def _write_m3u(
+    folder: Path, stage: Path, playlist: str, tracks: Sequence[_Track], earlier: EarlierExport
+) -> list[Path]:
+    """Write the playlist files in ``stage``, under the names they will have in ``folder``."""
     name = sanitize_filename(playlist or "Playlist")
     files = []
     for ext, encoding in ((".m3u", "utf-8-sig"), (".m3u8", "utf-8")):
-        path = stage / unused_path(folder / f"00_{name}{ext}").name
+        path = stage / export_name(folder, f"00_{name}{ext}", earlier)
         with path.open("x", encoding=encoding) as stream:
             stream.write("#EXTM3U\n")
             for track in tracks:
@@ -293,6 +303,7 @@ class _Job:
     token: CancelToken | None
     closing: StopFn | None
     duration: Callable[[str], float] | None
+    earlier: EarlierExport = NO_EARLIER_EXPORT  # what this export replaces
 
     def stopping(self) -> bool:
         """Stop before publishing if cancelled or closing."""
@@ -366,7 +377,7 @@ def _stage_track(job: _Job, stage: Path, path: str, number: str) -> _Track:
         raise _Unusable("empty file")
     stem = sanitize_filename(source.stem)
     suffix = ".wav" if job.playlist is None else ".mp3"
-    dest = stage / unused_path(job.folder / f"{number} - {stem}{suffix}").name
+    dest = stage / export_name(job.folder, f"{number} - {stem}{suffix}", job.earlier)
     volume = _prepare_track(job, source, dest)
     if job.stopping():
         raise InterruptedError
@@ -452,7 +463,7 @@ def _stage_export(
     playlist_file = ""
     if job.playlist is not None:
         try:
-            lists = _write_m3u(job.folder, stage, job.playlist, tracks)
+            lists = _write_m3u(job.folder, stage, job.playlist, tracks, job.earlier)
         except (OSError, ValueError, OverflowError) as err:
             logger.warning("Playlist write failed: %s", err)
             return ExportReport(
@@ -467,7 +478,7 @@ def _stage_export(
             playlist_file = lists[0].name
     if status:
         status("Checking and saving the exported files...")
-    issues = publish_export(job.folder, output, job.replace, job.stopping, files)
+    issues = publish_export(job.folder, output, job.replace, job.stopping, files, job.earlier)
     return ExportReport(
         total,
         len(tracks),
@@ -489,10 +500,16 @@ def _run_export(
     error: Callable[[str], None] | None,
     cancelled: Callable[[int, int], None] | None,
 ) -> None:
+    """Do the whole export and report how it ended through exactly one of the callbacks."""
     report = ExportReport(len(files), 0)
     try:
         if not job.stopping():
             job.folder.mkdir(parents=True, exist_ok=True)
+            settle_interrupted_exports(job.folder)
+            if job.replace:
+                if status:
+                    status("Checking the earlier songs...")
+                job = replace(job, earlier=read_earlier_export(job.folder, files, job.stopping))
             with tempfile.TemporaryDirectory(dir=job.folder, prefix=".uas-") as stage:
                 report = _stage_export(job, Path(stage), files, progress, status)
     except Exception as err:  # last guard for the worker
