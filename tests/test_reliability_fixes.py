@@ -15,7 +15,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 from app.controllers.download_controller import DownloadController
-from app.controllers.library_controller import LibraryController
+from app.controllers.library_controller import UNDO_DIR_NAME, LibraryController
 from app.controllers.playlist_controller import PlaylistController
 from app.core.cache_manager import cache_mgr
 from app.main import STATUS_BAR_BG, UltimateAudioStudio
@@ -237,12 +237,13 @@ class TestMultiDelete(unittest.TestCase):
             Path(song).write_text("audio")
             playlists = {"P": [song]}
             lib = LibraryController(None)
-            with patch("app.controllers.library_controller.shutil.move", side_effect=PermissionError(32, "in use")):
+            with open(song, "rb"):  # Windows does not move a file that is open
                 staged, failed = lib.stage_delete_many([song], playlists)
             self.assertEqual(staged, [])
             self.assertEqual([name for name, _e in failed], ["locked.mp3"])
             self.assertEqual(playlists["P"], [song])
             self.assertTrue(os.path.exists(song))
+            self.assertEqual(os.listdir(os.path.join(td, UNDO_DIR_NAME)), [])  # no copy left behind
 
 
 class TestMainWindowHelpers(unittest.TestCase):

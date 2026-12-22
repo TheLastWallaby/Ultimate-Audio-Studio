@@ -68,6 +68,8 @@ class AudioEngine:
         # One lock per converted file: loading a song converts it ahead of time and Play converts it
         # too, and the second run must wait for the first instead of reading its half-written file.
         self._convert_locks: dict[str, threading.Lock] = {}
+        # The conversions running now, by song, so one can be stopped (``stop_converting``).
+        self._conversions: dict[str, threading.Event] = {}
         self._init_mixer()
 
     def _init_mixer(self) -> bool:
@@ -150,21 +152,33 @@ class AudioEngine:
         self._remember_playable(filepath, str(wav))
         return str(wav)
 
-    @staticmethod
-    def _convert_to_wav(filepath: str, wav: Path) -> bool:
+    def stop_converting(self, filepath: str) -> None:
+        """Stop a conversion of ``filepath`` that is running: it holds the song open until it is done."""
+        with self._cache_lock:
+            running = self._conversions.get(str(Path(filepath).absolute()).casefold())
+        if running is not None:
+            running.set()
+
+    def _convert_to_wav(self, filepath: str, wav: Path) -> bool:
         """Convert ``filepath`` to ``wav`` with FFmpeg; True when a complete WAV is in place.
 
         FFmpeg writes under a temporary name that is renamed only after a clean finish, so a run
         that times out or fails never leaves a half-written WAV that a later call would play.
         """
         partial = wav.with_name(f"{wav.name}.{os.getpid()}.{threading.get_ident()}.partial")
+        song_key = str(Path(filepath).absolute()).casefold()
+        stop = threading.Event()
+        with self._cache_lock:
+            self._conversions[song_key] = stop
         try:
             wav.parent.mkdir(parents=True, exist_ok=True)
             args = ["-y", "-i", filepath, "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", "-f", "wav", str(partial)]
-            result = run_ffmpeg(args, timeout=_conversion_timeout_sec(filepath))
+            result = run_ffmpeg(args, timeout=_conversion_timeout_sec(filepath), cancel_event=stop)
             if result.returncode == 0 and _has_content(partial):
                 os.replace(partial, wav)
                 return True
+            if stop.is_set():
+                return False
             logger.warning(
                 "Converting %s for playback failed (code %s): %s",
                 Path(filepath).name,
@@ -174,6 +188,8 @@ class AudioEngine:
         except OSError as err:
             logger.warning("Converting %s for playback failed: %s", Path(filepath).name, err)
         finally:
+            with self._cache_lock:
+                self._conversions.pop(song_key, None)
             # Gone after a successful rename; a leftover is never read, so a failure here is harmless.
             with contextlib.suppress(OSError):
                 partial.unlink()

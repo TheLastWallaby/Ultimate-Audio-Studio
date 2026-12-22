@@ -7,14 +7,13 @@ import ctypes
 import logging
 import os
 import re
-import shutil
 import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.config import AUDIO_EXTS, log_error
+from app.config import AUDIO_EXTS
 from app.core.file_utils import copy_file_atomic, remove_work_file, replace_with_retry, unused_path
 from app.core.task_manager import task_mgr
 from app.services.clipper import discard_orphan_backup, find_orphan_backups, original_backup_path
@@ -321,16 +320,18 @@ class LibraryController:
         return self._stage_one_delete(filepath, playlists)
 
     def stage_delete_many(
-        self, filepaths: list[str], playlists: dict[str, list[str]]
+        self, filepaths: list[str], playlists: dict[str, list[str]], same_batch: bool = False
     ) -> tuple[list[str], list[tuple[str, OSError]]]:
         """Stage several files for deletion as one undoable batch.
 
         Returns the staged file names and ``(file name, error)`` for files that could not be moved
         (for example because another program has them open); those stay in the Library untouched.
+        ``same_batch`` adds the files to the batch staged last, so that one Undo brings back both.
         """
         if _send2trash is None:
             raise OSError("The Recycle Bin is unavailable")
-        self.flush_pending_trash(background=True)
+        if not same_batch:
+            self.flush_pending_trash(background=True)
         staged: list[str] = []
         failed: list[tuple[str, OSError]] = []
         for filepath in filepaths:
@@ -347,40 +348,41 @@ class LibraryController:
         The file keeps its real name inside a unique sub-folder, and is moved back to its original
         location before going to the Recycle Bin, so a later 'Restore' from the Bin works normally.
         """
-        folder = os.path.dirname(filepath)
-        filename = os.path.basename(filepath)
-        staging_dir = os.path.join(folder, UNDO_DIR_NAME, uuid.uuid4().hex)
-        os.makedirs(staging_dir, exist_ok=True)
-        _hide_path(os.path.join(folder, UNDO_DIR_NAME))
-        staging_path = os.path.join(staging_dir, filename)
+        song = Path(filepath)
+        undo_root = song.parent / UNDO_DIR_NAME
+        staging_dir = undo_root / uuid.uuid4().hex
+        staging_dir.mkdir(parents=True)
+        _hide_path(str(undo_root))
+        staged = staging_dir / song.name
 
-        # Move first: if the file is locked, playlists must stay as they were.
+        # Move first: if the file is locked, playlists must stay as they were. A rename, never a
+        # copy: copying a song that is in use left a second, full-size copy in the undo folder.
         try:
-            shutil.move(filepath, staging_path)
+            song.rename(staged)
         except OSError:
             with contextlib.suppress(OSError):
-                os.rmdir(staging_dir)
+                staging_dir.rmdir()
             raise
 
         # The untrimmed backup of a trimmed song goes (and comes back on Undo) with it.
-        backup = original_backup_path(filepath)
-        if os.path.isfile(backup):
+        backup = Path(original_backup_path(filepath))
+        if backup.is_file():
             try:
-                shutil.move(backup, original_backup_path(staging_path))
-            except OSError as e:
-                log_error(f"stage backup {backup}: {e}")
+                backup.rename(original_backup_path(str(staged)))
+            except OSError as err:
+                logger.warning("The backup of %s could not be staged with it: %s", song.name, err)
 
         # Remember playlists where this track was present
-        target = os.path.abspath(filepath).lower()
+        target = _path_key(song)
         affected_playlists = []
         for pl_name, tracks in playlists.items():
-            indices = [i for i, t in enumerate(tracks) if os.path.abspath(t).lower() == target]
+            indices = [i for i, track in enumerate(tracks) if _path_key(Path(track)) == target]
             if indices:
                 affected_playlists.append((pl_name, indices))
-                playlists[pl_name] = [t for t in tracks if os.path.abspath(t).lower() != target]
+                playlists[pl_name] = [track for track in tracks if _path_key(Path(track)) != target]
 
-        self._pending_deletes.append((filepath, staging_path, filename, affected_playlists))
-        return filename
+        self._pending_deletes.append((filepath, str(staged), song.name, affected_playlists))
+        return song.name
 
     def playlist_renamed(self, old_name: str, new_name: str) -> None:
         """Let Undo put deleted songs back into a playlist that has a new name since."""

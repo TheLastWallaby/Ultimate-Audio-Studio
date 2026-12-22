@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import time
 import tkinter as tk
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -33,6 +32,11 @@ logger = logging.getLogger(__name__)
 LARGE_IMPORT_SONGS = 200
 LARGE_IMPORT_BYTES = 2 * 1024**3
 LIBRARY_WATCH_MS = 12000
+# A delete is tried this many more times, this far apart, while a song is still in use (2 seconds).
+DELETE_ATTEMPTS = 10
+DELETE_RETRY_MS = 200
+# Windows: "used by another process" and "another process has locked a portion of the file".
+_IN_USE_WINERRORS = (32, 33)
 # Up to this many rows whose details are not in memory yet are looked up at once (a few disk checks
 # each, no file is opened). Above it the rows show their file names until the background reader has
 # been through them, so a long list is never drawn at the speed of the disk.
@@ -116,6 +120,8 @@ class LibraryMixin(AppBase):
     _unavailable_library_folder: str | None = None
     # True while the Library watcher is reading the folder on a worker (one read at a time).
     _library_scan_running = False
+    # True while a delete waits for a song that is still in use (``_delete_songs``).
+    _deleting_songs = False
     _folder_request = 0
     # True when the Library folder could not be found the last time it was read (its drive was
     # unplugged while the app was open). The empty list then says so, not "Your Library is empty".
@@ -733,6 +739,9 @@ class LibraryMixin(AppBase):
 
     def delete_library_file(self) -> None:
         """Move every selected song to the Recycle Bin (one confirmation, one Undo)."""
+        if self._deleting_songs:
+            self.set_status("Still deleting. Try again in a moment.", icon="⏳")
+            return
         sel = [i for i in listbox_selection(self.listbox_lib) if i < len(self.visible_files)]
         if not sel:
             dialogs.show_warning(self.root, "Select a Song", "Please click a song in your Library first.")
@@ -769,26 +778,68 @@ class LibraryMixin(AppBase):
         ):
             return
 
-        # Only the song in the player is held open by it; music from any other song keeps playing.
+        self._delete_songs(paths, recyclable)
+
+    def _delete_songs(self, paths: list[str], recyclable: bool) -> None:
+        """Take the songs out of the Library, trying again for a moment while one is still in use.
+
+        The app itself may be reading a song that was just clicked (its waveform, picture or length,
+        or a conversion to play it). That work is stopped, but Windows frees the file only a moment
+        later, so the delete is not reported as failed before then.
+        """
+        staged: list[str] = []
+        failed: list[tuple[str, OSError]] = []
+        self._deleting_songs = True
+
+        def _try(remaining: list[str], attempt: int) -> None:
+            if self._is_shutting_down:
+                return
+            self._let_go_of(remaining)
+            try:
+                moved, stuck = self.library_ctrl.stage_delete_many(remaining, self.playlists, same_batch=attempt > 0)
+            except OSError as err:
+                self._deleting_songs = False
+                logger.error("Could not delete the selected songs: %s", err)
+                show_friendly_error(self.root, err, "generic")
+                return
+            staged.extend(moved)
+            in_use = [name for name, err in stuck if getattr(err, "winerror", None) in _IN_USE_WINERRORS]
+            if in_use and attempt < DELETE_ATTEMPTS:
+                failed.extend((name, err) for name, err in stuck if name not in in_use)
+                if attempt == 0:
+                    self.hide_undo()  # it belongs to the delete before this one
+                    self.set_status(f"Deleting {len(paths)} song(s)...", icon="⏳")
+                again = [path for path in remaining if Path(path).name in in_use]
+                self._safe_after(DELETE_RETRY_MS, _try, again, attempt + 1)
+                return
+            failed.extend(stuck)
+            self._deleting_songs = False
+            self._songs_deleted(staged, failed, recyclable)
+
+        _try(paths, 0)
+
+    def _let_go_of(self, paths: Sequence[str]) -> None:
+        """Stop everything in the app that keeps one of these songs open.
+
+        Only the song in the player is held open by it; music from any other song keeps playing.
+        """
         if any(_same_song(self.selected_file_path, path) for path in paths):
             self.stop_audio(user=True)
             self.selected_file_path = None
             self.lbl_selected.config(text="No song selected")
             self.lbl_selected_artist.config(text="Click a song on the left to start")
             self._draw_placeholder_cover()
+            self._stop_waveform_analysis()
             self._current_peaks = []
             self._render_waveform(full_redraw=True)
             self._update_restore_original_button()
-            time.sleep(0.05)  # let Windows release the file before it is moved
         if any(_same_song(self._pending_library_song, path) for path in paths):
             self._pending_library_song = None
+        for path in paths:
+            self.audio_engine.stop_converting(path)
 
-        try:
-            staged, failed = self.library_ctrl.stage_delete_many(paths, self.playlists)
-        except OSError as err:
-            logger.error("Could not delete the selected songs: %s", err)
-            show_friendly_error(self.root, err, "generic")
-            return
+    def _songs_deleted(self, staged: list[str], failed: list[tuple[str, OSError]], recyclable: bool) -> None:
+        """Update the lists after a delete, offer Undo, and name the songs that could not be deleted."""
         self._resync_playlist_index()
         self.save_playlists()
         self.refresh_playlist_listbox()
@@ -803,6 +854,8 @@ class LibraryMixin(AppBase):
             )
             self.show_undo(done, callback=self._undo_delete_file)
         if failed:
+            if not staged:
+                self.set_status("No songs were deleted.", icon="⚠️")
             fe = friendly_error(failed[0][1], "generic")
             listed = "\n".join(f"• {name}" for name, _err in failed[:8])
             show_error(

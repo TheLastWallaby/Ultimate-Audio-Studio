@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import queue
 import subprocess
 import threading
 import time
@@ -176,27 +177,27 @@ class PlayerMixin(AppBase):
 
         self._art_queue.put((filepath, current_req, int(self.canvas_cover.cget("width"))))
 
-    def _load_waveform(self, filepath: str) -> None:
+    def _stop_waveform_analysis(self) -> None:
+        """Stop reading the last song's waveform; FFmpeg holds that song open while it does."""
         self._waveform_req_id += 1
-        current_req = self._waveform_req_id
-
-        # Eagerly cancel any active FFmpeg extraction
+        self._waveform_loading = False
         if self._active_waveform_proc:
-            try:
+            with contextlib.suppress(OSError):  # it ended by itself a moment ago
                 self._active_waveform_proc.terminate()
-            except Exception:
-                pass
             self._active_waveform_proc = None
         self._active_waveform_cancel.set()
         self._active_waveform_cancel = threading.Event()
 
         # Drain obsolete items from queue
-        while not self._waveform_queue.empty():
-            try:
+        with contextlib.suppress(queue.Empty):
+            while True:
                 self._waveform_queue.get_nowait()
                 self._waveform_queue.task_done()
-            except Exception:
-                break
+
+    def _load_waveform(self, filepath: str) -> None:
+        """Show ``filepath``'s waveform: from the cache, or as soon as a worker has analysed the song."""
+        self._stop_waveform_analysis()
+        current_req = self._waveform_req_id
 
         # Check persistent cache first (entries from older versions lack loudness: re-analyze those)
         disk_peaks = cache_mgr.get_peaks(filepath)
