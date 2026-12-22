@@ -58,6 +58,11 @@ def test_a_newer_song_with_the_same_name_is_not_mistaken_for_the_deleted_one(tmp
     assert song.read_bytes() == b"new download"
 
 
+def _about_the_song(warning: MagicMock) -> list[tuple[str, str]]:
+    """Title and text of the warnings about a song that was not deleted."""
+    return [call.args[1:3] for call in warning.call_args_list if call.args[1] == "Song Not Deleted"]
+
+
 def test_the_window_shows_the_song_again_and_says_why(studio: UltimateAudioStudio, tmp_path: Path) -> None:
     song = _song(tmp_path, "a.mp3")
     studio.library_folder = str(tmp_path)
@@ -72,11 +77,12 @@ def test_the_window_shows_the_song_again_and_says_why(studio: UltimateAudioStudi
     with patch(RECYCLE, _refuse({"a.mp3"})), patch("app.ui.dialogs.show_warning") as warning:
         studio.hide_undo(flush=True)  # what happens when the time for Undo is over
         deadline = time.monotonic() + 5
-        while not warning.called and time.monotonic() < deadline:
+        # By title: on a PC without FFmpeg the window adds a warning of its own.
+        while not _about_the_song(warning) and time.monotonic() < deadline:
             studio.root.update()
             time.sleep(0.01)
 
-    title, message = warning.call_args[0][1:]
+    ((title, message),) = _about_the_song(warning)
     assert title == "Song Not Deleted"
     assert "a.mp3" in message and "back in your Library" in message
     assert studio.library_files == ["a.mp3"]
