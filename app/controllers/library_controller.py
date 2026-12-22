@@ -371,6 +371,13 @@ class LibraryController:
         self._pending_deletes.append((filepath, staging_path, filename, affected_playlists))
         return filename
 
+    def playlist_renamed(self, old_name: str, new_name: str) -> None:
+        """Let Undo put deleted songs back into a playlist that has a new name since."""
+        self._pending_deletes = [
+            (path, staged, name, [(new_name if pl == old_name else pl, places) for pl, places in affected])
+            for path, staged, name, affected in self._pending_deletes
+        ]
+
     def undo_delete(self, playlists: dict[str, list[str]]) -> UndoResult:
         """Put the staged deleted file(s) back in the Library and the playlists.
 
