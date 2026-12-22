@@ -51,15 +51,16 @@ os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
 TK_STARTUP_ATTEMPTS = 3
 # The start-up errors that come and go: Tcl could not read one of its own library files just then.
-_TK_STARTUP_HICCUPS = ("init.tcl", "auto.tcl", "tcl_findLibrary")
+_TK_STARTUP_HICCUPS = ("Can't find a usable", "couldn't read file", "tcl_findLibrary")
 
 
 def _retry_tk_startup() -> None:
     """Make ``tk.Tk()`` try again when Tcl fails to start with an error like "Can't find a usable init.tcl".
 
-    On the Windows CI runners, and when several test runs share a PC, such an error appears now and then while a window is being created,
-    before any test code runs, and the same test passes on the next run. The suite opens well over
-    a hundred windows, so one such hiccup would otherwise fail a whole CI run (and block a release).
+    On the Windows CI runners, and when several test runs share a PC, such an error appears now and
+    then while a window is being created, before any test code runs, and the same test passes on the
+    next run. Which file is missing differs each time. The suite opens well over a hundred windows,
+    so one such hiccup would otherwise fail a whole CI run (and block a release).
     Any other start-up error, or one that keeps happening, is raised as usual.
     """
     import tkinter as tk
