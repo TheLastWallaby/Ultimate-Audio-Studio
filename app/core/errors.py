@@ -6,9 +6,12 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-__all__ = ["FriendlyError", "friendly_error", "is_recognised"]
+__all__ = ["BatchProblem", "FriendlyError", "batch_problem", "friendly_error", "is_recognised"]
 
 ErrorContext = Literal["download", "search", "export", "save_clip", "playback", "import", "update", "generic"]
+
+# Why the rest of a playlist would fail as well: surely no internet, perhaps none, or a full disk.
+BatchProblem = Literal["", "offline", "maybe_offline", "full"]
 
 
 @dataclass(slots=True, frozen=True)
@@ -56,9 +59,20 @@ _OFFLINE_RULE = _Rule(
     f"The app could not reach the internet.\n\n{_OFFLINE_STEPS}",
     online=True,
 )
+# The computer's own connection is gone. The other errors of ``_OFFLINE_RULE``, such as a timeout, can
+# also be the trouble of one video or one slow server.
+_SURELY_OFFLINE_RE = re.compile(
+    r"getaddrinfo|name resolution|failed to resolve|network is unreachable|no internet", re.I
+)
 # The work that talks to YouTube; only there can an ``online`` rule be the explanation.
 _ONLINE_CONTEXTS: frozenset[ErrorContext] = frozenset({"download", "search"})
 
+_DISK_FULL_RULE = _Rule(
+    re.compile(r"no space left|errno 28|disk (?:is )?full|not enough space|winerror 112", re.I),
+    "Disk Is Full",
+    "There is not enough free space to save the file.\n\n"
+    "• Delete some files you no longer need, or choose a different drive, then try again.",
+)
 # Evaluated in order; the first match wins.
 _RULES: tuple[_Rule, ...] = (
     _Rule(
@@ -131,12 +145,7 @@ _RULES: tuple[_Rule, ...] = (
         suggests_update=True,
         online=True,
     ),
-    _Rule(
-        re.compile(r"no space left|errno 28|disk (?:is )?full|not enough space|winerror 112", re.I),
-        "Disk Is Full",
-        "There is not enough free space to save the file.\n\n"
-        "• Delete some files you no longer need, or choose a different drive, then try again.",
-    ),
+    _DISK_FULL_RULE,
     _Rule(
         re.compile(r"write[- ]protect|winerror 19\b", re.I),
         "Drive Is Locked",
@@ -224,3 +233,14 @@ def friendly_error(raw: object, context: ErrorContext = "generic") -> FriendlyEr
         if rule.pattern.search(text):
             return FriendlyError(rule.title, rule.message, rule.suggests_update)
     return _GENERIC.get(context, _GENERIC["generic"])
+
+
+def batch_problem(raw: object) -> BatchProblem:
+    """Whether a failed download means that the next songs would fail too ("" when only this one did)."""
+    text = str(raw or "")
+    first = next((rule for rule in _RULES if rule.pattern.search(text)), None)
+    if first is _DISK_FULL_RULE:
+        return "full"
+    if first is _OFFLINE_RULE and "http error" not in text.lower():  # an HTTP error is a server's answer
+        return "offline" if _SURELY_OFFLINE_RE.search(text) else "maybe_offline"
+    return ""

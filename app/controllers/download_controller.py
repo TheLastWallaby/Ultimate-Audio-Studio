@@ -191,12 +191,14 @@ class DownloadController:
         on_error: Callable[[str], None],
         probed: dict[str, Any] | None = None,
         on_track_duplicate: Callable[[int, int, str], None] | None = None,
+        on_batch_stopped: Callable[[list[str], int, str], None] | None = None,
     ) -> None:
         """Scan a YouTube playlist, then download every track, as one cancellable job.
 
         The scan belongs to the job, so Stop works while scanning and ``is_downloading`` is already
         true (an update restart is refused) before the first track starts. Pass ``probed`` (from
-        :meth:`probe_playlist`) to skip scanning again.
+        :meth:`probe_playlist`) to skip scanning again. ``on_batch_stopped(files, total, error)`` ends a
+        download that could not go on: the internet is gone or the disk is full.
         """
         job = self.reset_cancel()
         self.is_downloading = True
@@ -212,6 +214,11 @@ class DownloadController:
         def _batch_complete(downloaded_files: list[str], total: int) -> None:
             self.is_downloading = False
             on_batch_complete(downloaded_files, total)
+
+        def _batch_stopped(downloaded_files: list[str], total: int, err: str) -> None:
+            self.is_downloading = False
+            if on_batch_stopped:
+                on_batch_stopped(downloaded_files, total, err)
 
         def _worker() -> None:
             try:
@@ -240,6 +247,7 @@ class DownloadController:
                 on_error=self._for_job(job, _error),
                 on_track_failed=self._for_job(job, on_track_failed),
                 on_track_duplicate=self._for_job(job, on_track_duplicate) if on_track_duplicate else None,
+                on_batch_stopped=self._for_job(job, _batch_stopped) if on_batch_stopped else None,
             )
 
         task_mgr.submit_task(_worker)
