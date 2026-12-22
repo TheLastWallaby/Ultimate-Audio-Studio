@@ -531,35 +531,6 @@ class TestApprovedEnhancements(unittest.TestCase):
 class TestPhase2ApprovedEnhancements(unittest.TestCase):
     """Automated tests verifying approved improvements: Items 1, 2, 4, 7, 8, 10, 11, 12, 13, 14."""
 
-    def test_item1_library_preindexed_search(self):
-        """Item 1: Pre-indexed search in LibraryController."""
-        from app.controllers.library_controller import LibraryController
-
-        ctrl = LibraryController(None)
-        files = ["track_a.mp3", "track_b.mp3", "track_c.mp3"]
-        metadata_map = {
-            os.path.join("C:/Music", "track_a.mp3"): {"title": "Bohemian Rhapsody", "artist": "Queen"},
-            os.path.join("C:/Music", "track_b.mp3"): {"title": "Hotel California", "artist": "Eagles"},
-            os.path.join("C:/Music", "track_c.mp3"): {"title": "Radio Ga Ga", "artist": "Queen"},
-        }
-
-        def get_meta(path):
-            return metadata_map.get(path, {})
-
-        ctrl.update_search_index("C:/Music", files, get_metadata_fn=get_meta)
-
-        # Match by artist
-        queen_results = ctrl.filter_files(files, "C:/Music", "queen", get_metadata_fn=get_meta)
-        self.assertEqual(queen_results, ["track_a.mp3", "track_c.mp3"])
-
-        # Match by title
-        california_results = ctrl.filter_files(files, "C:/Music", "california", get_metadata_fn=get_meta)
-        self.assertEqual(california_results, ["track_b.mp3"])
-
-        # Invalidation
-        ctrl.invalidate_search_index(os.path.join("C:/Music", "track_a.mp3"))
-        self.assertNotIn(os.path.join("C:/Music", "track_a.mp3"), ctrl._search_index)
-
     def test_item4_multiselect_add_to_playlist(self):
         """Item 4: Multi-select add songs to playlist."""
         playlists = {"RoadTrip": ["intro.mp3"]}
@@ -782,9 +753,7 @@ class TestPhase2ApprovedEnhancements(unittest.TestCase):
             f2 = os.path.join(td, "beta.wav")
             open(f1, "w").close()
             open(f2, "w").close()
-            files, visible = lib.scan_and_filter(td, "alpha")
-            self.assertEqual(len(files), 2)
-            self.assertEqual(visible, ["alpha.mp3"])
+            self.assertEqual(lib.scan_files(td), ["alpha.mp3", "beta.wav"])
 
             # import plan
             plan, exists = lib.build_import_plan([f1], td)

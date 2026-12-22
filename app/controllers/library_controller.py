@@ -1,4 +1,4 @@
-"""Library controller handling scanning, search filtering, renaming, file import, and safe deletion with undo."""
+"""Library controller handling scanning, renaming, file import, and safe deletion with undo."""
 
 from __future__ import annotations
 
@@ -10,10 +10,9 @@ import re
 import shutil
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from app.config import AUDIO_EXTS, log_error
 from app.core.file_utils import copy_file_atomic, remove_work_file, replace_with_retry, unused_path
@@ -26,8 +25,6 @@ except ImportError:
     _send2trash = None
 
 logger = logging.getLogger(__name__)
-
-MetadataFn = Callable[[str], Mapping[str, Any]]
 
 UNDO_DIR_NAME = ".undo_trash"
 # Temporary files this app makes in the Library folder while it copies, clips or restores a song. Each
@@ -206,12 +203,11 @@ def _replace_song(src: Path, dest: Path) -> None:
 
 
 class LibraryController:
-    """Manages audio files in the music library, search queries, renaming, and safe deletion with undo."""
+    """Manages audio files in the music library, renaming, and safe deletion with undo."""
 
     def __init__(self, app: object) -> None:
         self.app = app
         self._pending_deletes: list[PendingDelete] = []
-        self._search_index: dict[str, str] = {}
 
     def scan_files(self, folder: str | Path) -> list[str]:
         """The audio file names in ``folder``, sorted; empty when the folder cannot be read.
@@ -230,14 +226,6 @@ class LibraryController:
             return []
         songs = [name for name in names if name.lower().endswith(AUDIO_EXTS) and not _WORK_FILE_RE.match(name)]
         return sorted(songs, key=str.lower)
-
-    def scan_and_filter(
-        self, folder: str, query: str = "", get_metadata_fn: MetadataFn | None = None
-    ) -> tuple[list[str], list[str]]:
-        """Scan folder for audio files and filter by query."""
-        files = self.scan_files(folder)
-        visible = self.filter_files(files, folder, query, get_metadata_fn=get_metadata_fn)
-        return files, visible
 
     @staticmethod
     def build_import_plan(
@@ -278,48 +266,6 @@ class LibraryController:
                 dest_exists.append(dest.name)
         return planned, dest_exists
 
-    def update_search_index(self, folder: str, files: Sequence[str], get_metadata_fn: MetadataFn | None = None) -> None:
-        """Pre-index searchable strings for library files."""
-        for f in files:
-            f_path = os.path.join(folder, f)
-            if f_path not in self._search_index:
-                meta = get_metadata_fn(f_path) if get_metadata_fn else {}
-                title = meta.get("title", "") if meta else ""
-                artist = meta.get("artist", "") if meta else ""
-                self._search_index[f_path] = f"{f} {title} {artist}".lower()
-
-    def invalidate_search_index(self, filepath: str | None = None) -> None:
-        """Invalidate search index for single file or entire library."""
-        if filepath:
-            self._search_index.pop(filepath, None)
-            norm = os.path.abspath(filepath).lower()
-            keys_to_del = [k for k in self._search_index if os.path.abspath(k).lower() == norm]
-            for k in keys_to_del:
-                self._search_index.pop(k, None)
-        else:
-            self._search_index.clear()
-
-    def filter_files(
-        self, files: Sequence[str], folder: str, query: str, get_metadata_fn: MetadataFn | None = None
-    ) -> list[str]:
-        """Filter files by search query matching filename, title, or artist via pre-indexed lookup."""
-        q = (query or "").strip().lower()
-        if not q:
-            return list(files)
-        matches = []
-        for f in files:
-            f_path = os.path.join(folder, f)
-            searchable = self._search_index.get(f_path)
-            if searchable is None:
-                meta = get_metadata_fn(f_path) if get_metadata_fn else {}
-                title = meta.get("title", "") if meta else ""
-                artist = meta.get("artist", "") if meta else ""
-                searchable = f"{f} {title} {artist}".lower()
-                self._search_index[f_path] = searchable
-            if q in searchable:
-                matches.append(f)
-        return matches
-
     def rename_file(self, old_path: str, new_name: str, playlists: dict[str, list[str]]) -> str:
         """Rename a song on disk and in every playlist; returns its new path. Raises OSError."""
         old = Path(old_path)
@@ -347,8 +293,6 @@ class LibraryController:
                     logger.error("Original retained at %s after rollback failed: %s", new_backup, rollback)
                     raise OSError("The original song could not be put back") from err
             raise
-        self.invalidate_search_index(old_path)
-        self.invalidate_search_index(new_path)
         for tracks in playlists.values():
             for idx, track in enumerate(tracks):
                 if _path_key(Path(track)) == old_key:
@@ -421,7 +365,6 @@ class LibraryController:
                 affected_playlists.append((pl_name, indices))
                 playlists[pl_name] = [t for t in tracks if os.path.abspath(t).lower() != target]
 
-        self.invalidate_search_index(filepath)
         self._pending_deletes.append((filepath, staging_path, filename, affected_playlists))
         return filename
 
@@ -459,7 +402,6 @@ class LibraryController:
                 logger.error("Undo could not put %s back: %s", Path(orig_path).name, err)
                 still_staged.append(entry)
                 continue
-            self.invalidate_search_index(target)
             for pl_name, indices in affected_playlists:
                 if pl_name in playlists:
                     for idx in indices:

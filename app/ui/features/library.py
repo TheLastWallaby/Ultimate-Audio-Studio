@@ -513,7 +513,6 @@ class LibraryMixin(AppBase):
             # A replaced song keeps its name, so details and pictures remembered for it are now wrong.
             path = self._library_row_path(name)
             cache_mgr.invalidate(path)
-            self.library_ctrl.invalidate_search_index(path)
             self._art_cache.pop(path, None)
         self.refresh_library(preserve_view=True)
         reloaded = next(
@@ -709,7 +708,6 @@ class LibraryMixin(AppBase):
         if _same_song(self._replacing_song, path):
             self._replacing_song = None
         cache_mgr.invalidate(path)
-        self.library_ctrl.invalidate_search_index(path)
         self._known_rows().pop(path, None)
         self._art_cache.pop(path, None)
         self.refresh_library(preserve_view=True)

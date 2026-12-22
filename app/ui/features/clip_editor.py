@@ -400,7 +400,6 @@ class ClipEditorMixin(AppBase):
         self.btn_save_clip.config(text="💾 Save Clip", state=tk.NORMAL)
         self.set_busy(False)
         cache_mgr.invalidate(full_path)
-        self.library_ctrl.invalidate_search_index(full_path)
         self._art_cache.pop(full_path, None)
         if was_self_overwrite:
             self.refresh_library(select_name=name)
@@ -488,7 +487,6 @@ class ClipEditorMixin(AppBase):
             return
         name = Path(path).name
         cache_mgr.invalidate(path)
-        self.library_ctrl.invalidate_search_index(path)
         self._art_cache.pop(path, None)
         still_loaded = self.selected_file_path == path
         self.refresh_library(select_name=name if still_loaded else None, preserve_view=not still_loaded)
