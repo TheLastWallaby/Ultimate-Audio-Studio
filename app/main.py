@@ -115,6 +115,8 @@ UI_QUEUE_POLL_MS = 25
 # The window title starts with this; a second start finds the open window by it.
 WINDOW_TITLE_PREFIX = "Ultimate Audio Studio v"
 STATUS_FLASH_MS = 5000
+# How long closing the app waits for a stopped USB export to remove its half-made songs from the drive.
+EXPORT_CLEANUP_SEC = 3.0
 
 # A saved window size below this is not restored (the three columns would not fit).
 MIN_RESTORED_WIDTH, MIN_RESTORED_HEIGHT = 1020, 600
@@ -636,6 +638,8 @@ class UltimateAudioStudio(
             logger.warning("Could not finish recycling staged songs: %s", err)
         cache_mgr.flush()
         self._release_audio_file()
+        self.root.withdraw()
+        self.export_ctrl.wait_for_usb_export(EXPORT_CLEANUP_SEC)
         pygame.quit()
         cleanup_temp_caches()
         # Tk destroys each widget's Python commands, but Tcl timers survive the window.

@@ -23,11 +23,12 @@ from app.core.file_utils import copy_file_atomic, fsync_file, replace_with_retry
 from app.core.process_utils import CancelToken
 from app.services.export_files import (
     NO_EARLIER_EXPORT,
+    STAGE_PREFIX,
     EarlierExport,
+    clean_up_interrupted_exports,
     export_name,
     publish_export,
     read_earlier_export,
-    settle_interrupted_exports,
 )
 from app.services.export_files import find_previous_export as find_previous_export
 from app.services.ffmpeg_args import mp3_audio_only_args, mp3_output_args
@@ -505,12 +506,12 @@ def _run_export(
     try:
         if not job.stopping():
             job.folder.mkdir(parents=True, exist_ok=True)
-            settle_interrupted_exports(job.folder)
+            clean_up_interrupted_exports(job.folder)
             if job.replace:
                 if status:
                     status("Checking the earlier songs...")
                 job = replace(job, earlier=read_earlier_export(job.folder, files, job.stopping))
-            with tempfile.TemporaryDirectory(dir=job.folder, prefix=".uas-") as stage:
+            with tempfile.TemporaryDirectory(dir=job.folder, prefix=STAGE_PREFIX) as stage:
                 report = _stage_export(job, Path(stage), files, progress, status)
     except Exception as err:  # last guard for the worker
         if not job.stopping():

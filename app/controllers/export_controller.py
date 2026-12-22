@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import os
 import shutil
@@ -15,6 +16,7 @@ from app.config import log_error, sanitize_filename
 from app.core.task_manager import task_mgr
 from app.platform_utils import safely_eject_usb_drive
 from app.services.cd_burner import burn_cd
+from app.services.export_files import leftover_bytes
 from app.services.exporter import ExportReport, find_previous_export, usb_export_worker
 
 logger = logging.getLogger(__name__)
@@ -34,7 +36,9 @@ class UsbTarget:
     connected: bool  # the drive is still there
     previous: tuple[str, ...] = ()  # files an earlier export of this playlist left on it
     previous_bytes: int = 0  # the space those files take
-    free_bytes: int | None = None  # None when the drive would not say
+    # Includes what interrupted exports left behind, which the next export removes first. None when
+    # the drive would not say.
+    free_bytes: int | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -58,6 +62,7 @@ class ExportController:
         self._cancel_event = threading.Event()
         self._burn_lock = threading.Lock()
         self._writing = False
+        self._usb_export: concurrent.futures.Future[object] | None = None
 
     @property
     def writing_cd(self) -> bool:
@@ -72,6 +77,11 @@ class ExportController:
                 return False
             self._cancel_event.set()
             return True
+
+    def wait_for_usb_export(self, timeout: float) -> None:
+        """Give a cancelled USB export up to ``timeout`` seconds to remove its half-made songs."""
+        if self._usb_export is not None:
+            concurrent.futures.wait([self._usb_export], timeout=timeout)
 
     def _new_job(self) -> threading.Event:
         self._cancel_event = threading.Event()
@@ -103,7 +113,8 @@ class ExportController:
             logger.warning("The USB drive %s could not be read: %s", drive_root, err)
             return UsbTarget(connected=False)
         try:
-            free: int | None = shutil.disk_usage(root).free
+            leftovers = leftover_bytes(Path(self.usb_playlist_folder(drive_root, playlist_name)))
+            free: int | None = shutil.disk_usage(root).free + leftovers
         except OSError as err:
             logger.warning("The free space on %s could not be read: %s", drive_root, err)
             free = None
@@ -183,7 +194,7 @@ class ExportController:
         be written is reported through ``on_error`` like any other export failure.
         """
         pl_dest = self.usb_playlist_folder(dest_folder, playlist_name)
-        task_mgr.submit_task(
+        self._usb_export = task_mgr.submit_task(
             usb_export_worker,
             pl_dest,
             playlist_name,

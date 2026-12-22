@@ -618,7 +618,10 @@ def test_full_cd_folder_stops_the_cd_export(tmp_path: Path) -> None:
     cd.mkdir()
     done: list[ExportReport] = []
 
-    with patch("app.services.exporter.run_ffmpeg", side_effect=OSError(28, "No space left on device")) as ffmpeg:
+    with (
+        patch("app.services.exporter.encoders_at_once", return_value=1),  # so that the attempts can be counted
+        patch("app.services.exporter.run_ffmpeg", side_effect=OSError(28, "No space left on device")) as ffmpeg,
+    ):
         exporter.cd_export_worker(str(cd), _three_songs(tmp_path), on_success=done.append)
 
     assert done == [ExportReport(total=3, exported=0, stopped="full")]

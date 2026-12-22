@@ -143,7 +143,7 @@ def test_a_drive_pulled_out_in_the_middle_is_put_right_later(tmp_path: Path, ste
     assert len(list(drive.glob(".uas-old-*"))) == 1
     assert len(list(drive.rglob("*.mp3"))) >= 3  # nothing is lost at any moment
 
-    export_files.settle_interrupted_exports(drive)
+    export_files.clean_up_interrupted_exports(drive)
 
     assert _files(drive) == before
     assert not list(drive.glob(".uas-*"))
@@ -156,7 +156,7 @@ def test_a_drive_pulled_out_after_the_new_record_loses_only_the_old_songs(tmp_pa
     with patch.object(export_files, "_settle", side_effect=_PulledOut), pytest.raises(_PulledOut):
         exporter.usb_export_worker(str(drive), "Trip", songs[:2], clear_existing=True)
 
-    export_files.settle_interrupted_exports(drive)
+    export_files.clean_up_interrupted_exports(drive)
 
     assert sorted(path.name for path in drive.iterdir()) == NAMES
 
@@ -171,7 +171,7 @@ def test_a_damaged_journal_never_costs_a_song(tmp_path: Path) -> None:
     (drive / "01 - One.mp3").rename(hold / "01 - One.mp3")
     (hold / "journal.json").write_text("{", encoding="utf-8")
 
-    export_files.settle_interrupted_exports(drive)
+    export_files.clean_up_interrupted_exports(drive)
 
     assert _files(drive) == before
     assert not hold.exists()
@@ -183,7 +183,7 @@ def test_files_of_someone_else_in_the_holding_folder_stay(tmp_path: Path) -> Non
     hold.mkdir(parents=True)
     (hold / "holiday.jpg").write_bytes(b"photo")
 
-    export_files.settle_interrupted_exports(drive)
+    export_files.clean_up_interrupted_exports(drive)
 
     assert (hold / "holiday.jpg").read_bytes() == b"photo"
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -10,7 +11,7 @@ import re
 import stat
 import tempfile
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -19,10 +20,14 @@ from app.core.file_utils import atomic_save_json, remove_work_file
 logger = logging.getLogger(__name__)
 MANIFEST = "00_UAS_export.json"
 _OUTPUT = re.compile(r"(?:[0-9]{2,} - .+\.(?:mp3|wav)|00_.+\.m3u8?)", re.I)
+# New songs are prepared in a folder of this kind on the drive. A drive that is pulled out, or a PC
+# that is switched off, leaves it there with everything that was ready so far.
+STAGE_PREFIX = ".uas-"
+_STAGED = re.compile(rf"{_OUTPUT.pattern}(?:(?:\.[0-9]+)?\.partial)?", re.I)
 # While an export replaces an earlier one, the earlier files wait in a folder of this name, together
 # with the record of the new export. If the drive is pulled out meanwhile, the next export to it
 # either finishes the exchange or undoes it (``_settle``).
-_HOLD_PREFIX = ".uas-old-"
+_HOLD_PREFIX = f"{STAGE_PREFIX}old-"
 _JOURNAL = "journal.json"
 _JOURNAL_FILE = re.compile(r"journal\.json(?:\..+\.tmp)?")
 
@@ -279,9 +284,57 @@ def _undo(folder: Path, held: Sequence[Path], new: Mapping[str, str], earlier: M
             logger.error("Could not put %s back: %s", path, err)
 
 
-def settle_interrupted_exports(folder: Path) -> None:
-    """Finish or undo what an export that was cut off (an unplugged drive) left in ``folder``."""
-    for path in list(folder.iterdir()):
-        if path.name.startswith(_HOLD_PREFIX) and path.is_dir() and not _is_link(path):
-            logger.info("Settling an interrupted export in %s", folder)
-            _settle(folder, path)
+def _work_folders(folder: Path) -> Iterator[Path]:
+    """The app's own working folders in ``folder``; none when it cannot be read."""
+    try:
+        for path in list(folder.iterdir()):
+            if path.name.startswith(STAGE_PREFIX) and path.is_dir() and not _is_link(path):
+                yield path
+    except OSError as err:  # e.g. "System Volume Information", which only Windows may read
+        logger.debug("Could not look into %s: %s", folder, err)
+
+
+def _playlist_folders(folder: Path) -> list[Path]:
+    """``folder`` and the ones next to it: every playlist has its own folder on a drive."""
+    try:
+        beside = [path for path in folder.parent.iterdir() if path.is_dir() and not _is_link(path) and path != folder]
+    except OSError as err:
+        logger.warning("Could not look for leftovers beside %s: %s", folder, err)
+        beside = []
+    return [folder, *beside]
+
+
+def _leftover_files(stage: Path) -> list[Path]:
+    """The songs and playlist files, whole or cut off, that an interrupted export left in ``stage``."""
+    return [path for path in stage.iterdir() if _STAGED.fullmatch(path.name) and path.is_file() and not _is_link(path)]
+
+
+def leftover_bytes(folder: Path) -> int:
+    """The space that ``clean_up_interrupted_exports(folder)`` will free."""
+    total = 0
+    for place in _playlist_folders(folder):
+        for work in _work_folders(place):
+            if not work.name.startswith(_HOLD_PREFIX):
+                with contextlib.suppress(OSError):
+                    total += sum(path.stat().st_size for path in _leftover_files(work))
+    return total
+
+
+def clean_up_interrupted_exports(folder: Path) -> None:
+    """Finish, undo or remove what exports that were cut off left in ``folder`` and beside it.
+
+    Only one export runs at a time, so any working folder found before it starts is a leftover. A
+    folder that also holds something else is kept, with that file.
+    """
+    for place in _playlist_folders(folder):
+        for work in _work_folders(place):
+            logger.info("Cleaning up after an interrupted export: %s", work)
+            try:
+                if work.name.startswith(_HOLD_PREFIX):
+                    _settle(place, work)
+                    continue
+                for path in _leftover_files(work):
+                    remove_work_file(path)
+                work.rmdir()
+            except (OSError, ValueError) as err:
+                logger.warning("The folder %s could not be cleaned up: %s", work, err)
