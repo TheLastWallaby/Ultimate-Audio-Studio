@@ -297,13 +297,6 @@ class PlayerMixin(AppBase):
     def _current_play_seconds(self) -> float:
         return float(min(self.track_duration or 10**9, self.audio_engine.current_play_seconds()))
 
-    def _start_clock(self, start_pos: float) -> None:
-        self.play_start_offset = start_pos
-        self.audio_engine.start_clock(start_pos)
-        self.play_clock_origin = self.audio_engine.play_clock_origin
-        self.play_guard_until = time.monotonic() + 0.45
-        self.is_paused = False
-
     def _being_replaced(self, path: str) -> bool:
         """True (and says so) while Save Clip or Restore Original is about to swap ``path``'s file.
 
@@ -482,22 +475,10 @@ class PlayerMixin(AppBase):
             self.playback_ctrl.seek(v, self.track_duration)
 
     def _seek_playback(self, seconds: float) -> None:
+        """Go on playing from ``seconds`` into the song."""
         if not self.selected_file_path:
             return
-        if hasattr(self, "playback_ctrl"):
-            self.playback_ctrl.seek(seconds, self.track_duration)
-        else:
-            seek_sec = max(0.0, min(self.track_duration or seconds, seconds))
-            try:
-                pygame.mixer.music.play(start=seek_sec)
-                self._start_clock(seek_sec)
-            except Exception:
-                try:
-                    pygame.mixer.music.rewind()
-                    pygame.mixer.music.set_pos(seek_sec)
-                    self._start_clock(seek_sec)
-                except Exception:
-                    self.set_status("Seeking to exact position not supported for this audio stream.")
+        self.playback_ctrl.seek(seconds, self.track_duration)
         self._render_waveform()
 
     def _draw_vu_meter(self, level: int = 0) -> None:

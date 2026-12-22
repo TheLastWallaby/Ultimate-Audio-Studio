@@ -6,10 +6,11 @@ import logging
 import os
 import time
 from collections.abc import Sequence
+from pathlib import Path
 
 import pygame
 
-from app.config import ffmpeg_path, log_error
+from app.config import ffmpeg_path
 from app.core.audio_engine import AudioEngine
 from app.services.clipper import create_audition_slice
 
@@ -53,7 +54,6 @@ class PlaybackController:
         """Start playback of a track from start_sec."""
         self.stop(user=False)
         self.audio_engine.load_and_play(filepath, start_sec)
-        self.audio_engine.start_clock(start_sec)
         self.play_guard_until = time.monotonic() + 0.45
         self.is_paused = False
         self._scrubbed_while_paused = False
@@ -92,12 +92,11 @@ class PlaybackController:
         target_pos = self.paused_position
         if self._playing_audition_slice() and self._audition_slice_file:
             # Reloading the song itself would drop the preview's boost and fade.
-            pygame.mixer.music.load(self._audition_slice_file)
-            pygame.mixer.music.play(start=target_pos - self.clip_start_time)
-            self.audio_engine.start_clock(target_pos)
+            self.audio_engine.load_and_play(
+                self._audition_slice_file, target_pos - self.clip_start_time, clock_pos=target_pos
+            )
         elif current_track_path:
             self.audio_engine.load_and_play(current_track_path, target_pos)
-            self.audio_engine.start_clock(target_pos)
         self.is_paused = False
         self._scrubbed_while_paused = False
         self.play_guard_until = time.monotonic() + 0.45
@@ -133,8 +132,7 @@ class PlaybackController:
         file_pos = seek_sec - self.clip_start_time if in_slice else seek_sec
         if (self.is_playing_main or self.is_playing_playlist) and not self.is_paused:
             try:
-                pygame.mixer.music.play(start=file_pos)
-                self.audio_engine.start_clock(seek_sec)
+                self.audio_engine.play_from(file_pos, clock_pos=seek_sec)
                 self.play_guard_until = time.monotonic() + 0.45
             except pygame.error as err:
                 logger.info("Seeking with play(start=...) failed (%s); trying set_pos", err)
@@ -218,8 +216,7 @@ class PlaybackController:
         self.current_preview_filepath = filepath
 
         if preview_path:
-            pygame.mixer.music.load(preview_path)
-            pygame.mixer.music.play()
+            self.audio_engine.load_and_play(preview_path, clock_pos=s_time)
             self._is_audition_slice = True
             self._audition_slice_file = preview_path
         else:
@@ -227,7 +224,6 @@ class PlaybackController:
             self._audition_slice_file = None
             self.audio_engine.load_and_play(filepath, s_time)
 
-        self.audio_engine.start_clock(s_time)
         self.is_playing_main = True
         self.is_playing_playlist = False
         self.previewing_clip = True
@@ -239,18 +235,16 @@ class PlaybackController:
         if not self.previewing_clip or not self.loop_preview:
             return False
         try:
-            if self._is_audition_slice and self._audition_slice_file and os.path.exists(self._audition_slice_file):
-                pygame.mixer.music.play()
-                self.audio_engine.start_clock(self.clip_start_time)
+            if self._is_audition_slice and self._audition_slice_file and Path(self._audition_slice_file).exists():
+                self.audio_engine.play_from(0.0, clock_pos=self.clip_start_time)
                 self.play_guard_until = time.monotonic() + 0.35
                 return True
-            elif self.current_preview_filepath:
+            if self.current_preview_filepath:
                 self.audio_engine.load_and_play(self.current_preview_filepath, self.clip_start_time)
-                self.audio_engine.start_clock(self.clip_start_time)
                 self.play_guard_until = time.monotonic() + 0.35
                 return True
-        except Exception as e:
-            log_error(f"restart_clip_loop: {e}")
+        except (pygame.error, OSError) as err:
+            logger.warning("The clip preview could not be repeated: %s", err)
         return False
 
     def cleanup_audition_slice(self) -> None:
