@@ -62,6 +62,24 @@ def export_problems(report: ExportReport, drive: str = "The USB drive") -> str:
     return "\n\n".join(parts)
 
 
+def not_enough_space(target: UsbTarget, needed: int, playlist: str) -> str:
+    """Explain a drive without room for the export, and what to do about it."""
+    free = target.free_bytes or 0
+    text = (
+        f"The selected USB drive only has {free / 1024**2:.0f} MB of free space.\n\n"
+        f"This playlist needs about {needed / 1024**2:.0f} MB.\n\n"
+    )
+    if free + target.previous_bytes < needed:
+        return text + "Please delete files from the USB flash drive or use a drive with more free space."
+    # "Replace the old songs" sounds as if it made room first, so say why it does not.
+    return text + (
+        f"The songs from the earlier export of '{playlist}' take up {target.previous_bytes / 1024**2:.0f} MB. "
+        "They are only removed once the new songs are safely on the drive, so there must be room for both.\n\n"
+        f"To make room, delete the folder '{sanitize_filename(playlist or 'Playlist')}' from the USB drive. "
+        "Then export the playlist again."
+    )
+
+
 def quieter_note(report: ExportReport) -> str:
     """Names the songs that stay below the others in volume ("" when there are none).
 
@@ -405,17 +423,11 @@ class ExportMixin(AppBase):
                 return
             clear_existing = answer == "replace"
 
-        if target.free_bytes is not None:
-            free_bytes = target.free_bytes
-            if free_bytes < est_bytes:
-                dialogs.show_warning(
-                    self.root,
-                    "Not Enough Space on the USB Drive",
-                    f"The selected USB drive only has {free_bytes / 1024**2:.0f} MB of free space.\n\n"
-                    f"This playlist needs about {est_bytes / 1024**2:.0f} MB.\n\n"
-                    "Please delete files from the USB flash drive or use a drive with more free space.",
-                )
-                return
+        if target.free_bytes is not None and target.free_bytes < est_bytes:
+            dialogs.show_warning(
+                self.root, "Not Enough Space on the USB Drive", not_enough_space(target, est_bytes, playlist)
+            )
+            return
 
         self._export_drive_root = drive_root
         self._begin_export("Exporting...", f"Exporting {len(files)} songs to the USB flash drive...")
